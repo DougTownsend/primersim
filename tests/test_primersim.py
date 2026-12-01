@@ -12,6 +12,7 @@ Covers, per the phase-two handoff:
 """
 import os
 import sys
+import math
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -128,12 +129,71 @@ def test_token_parsing():
     print("  token parsing: add_address(1,'2r') -> (1,2,F,T), round-trips to ('1','2r')")
 
 
+def test_p_extend_model():
+    sim = build_sim(num_cpu=1)
+
+    # The feature is opt-in to preserve legacy simulation results.
+    assert sim.p_extend_model is None
+    assert sim.extension_probability("AAAAAAAA", "AAAAGAAA") == 1.0
+
+    sim.set_p_extend_model("rejali")
+    assert sim.p_extend_model == "rejali"
+    assert sim.p_extend_exponent == 1.0
+    assert sim.extension_probability("AAAAAAAA", "AAAAAAAA") == 1.0
+
+    # Terminal C(template)-A(primer): the authors measured 0.25 nt/s/poly
+    # against a 154 nt/s/poly matched substrate.
+    terminal_ca = sim.extension_probability("AAAA", "AAAG")
+    assert relerr(terminal_ca, 0.25 / 154.0) < 1e-12, terminal_ca
+
+    # File1/File2 forward RE3 geometry: C-A mismatch after three terminal
+    # matches. This checks the log interpolation between positions 2 and 4.
+    three_base_clamp = sim.extension_probability("AAAAAAAA", "AAAAGAAA")
+    assert relerr(three_base_clamp, 0.4629679516773648) < 1e-12, three_base_clamp
+
+    # Rejali measured through distance 10. Beyond that range the model
+    # deliberately applies no catalytic penalty.
+    assert sim.extension_probability("AAAAAAAAAAAA", "AGAAAAAAAAAA") == 1.0
+
+    sim.set_p_extend_model("rejali", exponent=0.5)
+    softened = sim.extension_probability("AAAA", "AAAG")
+    assert relerr(softened, math.sqrt(0.25 / 154.0)) < 1e-12, softened
+
+    sim.set_p_extend_model(
+        "position", threshold=5.0, exponent=2.0, floor=0.1
+    )
+    assert sim.p_extend_model == "position"
+    assert sim.p_extend_threshold == 5.0
+    assert sim.p_extend_floor == 0.1
+    assert relerr(
+        sim.extension_probability("AAAAAAAA", "AAAAGAAA"), 0.424
+    ) < 1e-12
+    assert sim.extension_probability("AAAAAAAA", "AAGAAAAA") == 1.0
+    assert sim.extension_probability("AAAAAAAA", "AAAAAAAA") == 1.0
+
+    sim.set_p_extend_model(None)
+    assert sim.extension_probability("AAAA", "AAAG") == 1.0
+
+    sim.set_address_extension_probabilities([1.0] * sim.num_addresses)
+    sim.set_address_extension_probabilities(None)
+    try:
+        sim.set_address_extension_probabilities([1.0])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("address P_extend length mismatch was accepted")
+    print(
+        "  P_extend: opt-in, terminal C-A and 3-base-clamp values match "
+        "the Rejali mapping; direct address override validates its shape"
+    )
+
+
 def main():
     if not os.path.exists(REGRESSION):
         sys.exit(f"missing {REGRESSION}; run `make && ./test_eq 24` first")
     failures = 0
     for name in ("test_parity", "test_determinism", "test_item9_consistency",
-                 "test_token_parsing"):
+                 "test_token_parsing", "test_p_extend_model"):
         try:
             print(f"[{name}]")
             globals()[name]()

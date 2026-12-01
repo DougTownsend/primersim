@@ -118,6 +118,21 @@ sim.set_temperature([60, 60, 59, 58, ...])   # per-cycle profile (touchdown PCR)
 
 A per-cycle profile's length must equal the `cycles` argument at simulate time.
 
+### Optional mismatch-extension gate
+
+PrimerSim normally treats every productively bound primer as extendable. An
+experimental model based on Rejali et al. can additionally penalize complexes
+with a mismatch near the primer's 3' end:
+
+```python
+sim.set_p_extend_model("rejali")
+probability = sim.extension_probability(primer_sequence, target_site_sequence)
+```
+
+The model is opt-in and disabled by default. It maps published relative
+extension rates to a per-cycle probability, so it carries important assay and
+interpretation limitations. See [the model documentation](docs/p_extend.md).
+
 ### Concentrations
 
 - `set_address_conc(x)` — a scalar seeds every address with the same initial

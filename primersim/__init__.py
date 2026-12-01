@@ -23,6 +23,7 @@ Example
 from __future__ import annotations
 
 import itertools
+import math
 import warnings
 from typing import Iterable, List, Optional, Sequence, Tuple, Union
 
@@ -124,7 +125,11 @@ class Simulator:
     """
 
     def __init__(self, primers_file: str, mv: float, dv: float, dntp: float,
-                 num_cpu: int, dh_3p_offset: float = 0.0):
+                 num_cpu: int, dh_3p_offset: float = 0.0,
+                 p_extend_model: Optional[str] = None,
+                 p_extend_exponent: float = 1.0,
+                 p_extend_threshold: float = 10.0,
+                 p_extend_floor: float = 0.0):
         self._engine = _core.Engine(primers_file, float(mv), float(dv),
                                     float(dntp), int(num_cpu))
         self._num_cpu = int(num_cpu)
@@ -132,6 +137,17 @@ class Simulator:
         if dh_3p_offset:
             self._engine.set_3p_dh_offset(float(dh_3p_offset))
         self._dh_3p_offset = float(dh_3p_offset)
+        self._p_extend_model: Optional[str] = None
+        self._p_extend_exponent = float(p_extend_exponent)
+        self._p_extend_threshold = float(p_extend_threshold)
+        self._p_extend_floor = float(p_extend_floor)
+        if p_extend_model is not None:
+            self.set_p_extend_model(
+                p_extend_model,
+                exponent=p_extend_exponent,
+                threshold=p_extend_threshold,
+                floor=p_extend_floor,
+            )
 
         # Experiment description, filled via the setters below.
         self._addresses: List[Tuple[int, int, bool, bool]] = []
@@ -262,6 +278,115 @@ class Simulator:
     @property
     def dh_3p_offset(self) -> float:
         return self._dh_3p_offset
+
+    def set_p_extend_model(self, model: Optional[str],
+                           *, exponent: float = 1.0,
+                           threshold: float = 10.0,
+                           floor: float = 0.0) -> None:
+        """Configure the empirical probability of extension.
+
+        ``model="rejali"`` uses the nearest 3'-mismatch position and
+        mismatch identity to scale productively bound primer according to
+        Rejali, Moric, and Wittwer (Clinical Chemistry 2018, 64:801-809).
+        The position curve is interpolated in log relative-rate space.
+
+        ``model="position"`` ignores mismatch identity and uses
+        ``floor + (1-floor)*(distance/threshold)**exponent`` below
+        ``threshold``, where distance is the matched 3' tail length. At or
+        above the threshold, extension probability is 1.
+
+        For the Rejali model, ``exponent=1`` uses the rate mapping directly;
+        values between 0 and 1 soften it, and 0 removes its penalty. The
+        position model requires an exponent greater than zero. Pass ``None``
+        or ``"off"`` to restore the legacy assumption that every productively
+        bound primer extends.
+
+        Both sequence-derived models use only the mismatch nearest the 3' end;
+        Primer3 thermodynamics continue to account for all mismatches in
+        binding.
+        """
+        exponent = float(exponent)
+        threshold = float(threshold)
+        floor = float(floor)
+        if not math.isfinite(exponent) or exponent < 0:
+            raise ValueError("p_extend exponent must be finite and >= 0")
+        if not math.isfinite(threshold) or threshold <= 0:
+            raise ValueError("p_extend threshold must be finite and > 0")
+        if not math.isfinite(floor) or not 0 <= floor <= 1:
+            raise ValueError("p_extend floor must be finite and in [0, 1]")
+        normalized = None if model is None else str(model).strip().lower()
+        if normalized in (None, "", "off", "none"):
+            self._engine.set_rejali_p_extend(False, exponent)
+            self._engine.set_position_p_extend(
+                False, threshold, max(exponent, 1.0), floor)
+            self._p_extend_model = None
+        elif normalized == "rejali":
+            self._engine.set_rejali_p_extend(True, exponent)
+            self._engine.set_position_p_extend(
+                False, threshold, max(exponent, 1.0), floor)
+            self._p_extend_model = "rejali"
+        elif normalized in ("position", "3p_position"):
+            if exponent <= 0:
+                raise ValueError(
+                    "position-model exponent must be finite and > 0")
+            self._engine.set_rejali_p_extend(False, exponent)
+            self._engine.set_position_p_extend(
+                True, threshold, exponent, floor)
+            self._p_extend_model = "position"
+        else:
+            raise ValueError(
+                "p_extend model must be None/'off', 'rejali', or 'position'")
+        self._p_extend_exponent = exponent
+        self._p_extend_threshold = threshold
+        self._p_extend_floor = floor
+
+    @property
+    def p_extend_model(self) -> Optional[str]:
+        return self._p_extend_model
+
+    @property
+    def p_extend_exponent(self) -> float:
+        return self._p_extend_exponent
+
+    @property
+    def p_extend_threshold(self) -> float:
+        return self._p_extend_threshold
+
+    @property
+    def p_extend_floor(self) -> float:
+        return self._p_extend_floor
+
+    def extension_probability(self, primer: str, target_site: str) -> float:
+        """Return the configured sequence-derived extension probability.
+
+        ``primer`` and ``target_site`` are both written 5'->3' in primer
+        identity orientation. A perfect match returns 1. If the model is off,
+        every input returns 1.
+        """
+        return float(self._engine.configured_extension_probability(
+            str(primer).upper(), str(target_site).upper()))
+
+    def set_address_extension_probabilities(
+            self, probabilities: Optional[Sequence[float]]) -> None:
+        """Override ``P_extend`` directly for each configured address.
+
+        ``probabilities[i]`` is applied to every productive primer/end
+        interaction with target address ``i``. This address-level override
+        takes precedence over the sequence-derived Rejali model and is meant
+        for calibration and sensitivity analysis. Pass ``None`` to clear it.
+        """
+        if probabilities is None:
+            self._engine.set_address_p_extend([])
+            return
+        values = [float(value) for value in probabilities]
+        if len(values) != len(self._addresses):
+            raise ValueError(
+                "extension probability count must equal number of addresses")
+        if any(not math.isfinite(value) or not 0.0 <= value <= 1.0
+               for value in values):
+            raise ValueError(
+                "address extension probabilities must be finite and in [0, 1]")
+        self._engine.set_address_p_extend(values)
 
     # ---- manual thermodynamic-cache control ----------------------------
     #

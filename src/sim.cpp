@@ -18,6 +18,20 @@
 
 namespace primersim{
 
+    static size_t terminal_match_distance(
+            const char *primer, const char *target_site) {
+        const size_t primer_len = strlen(primer);
+        const size_t target_len = strlen(target_site);
+        const size_t overlap = std::min(primer_len, target_len);
+        size_t distance = 0;
+        while (distance < overlap &&
+               primer[primer_len - 1 - distance] ==
+               target_site[target_len - 1 - distance]) {
+            ++distance;
+        }
+        return distance;
+    }
+
     Primeanneal::Primeanneal(){
         num_cpu = 1;
     }
@@ -53,6 +67,125 @@ namespace primersim{
         // keeps full double precision regardless of ThalReal.
         double dg = (double)dhds[dh] - (temp_c+273.15) * (double)dhds[ds];
         return dg_to_eq_const(dg, temp_c);
+    }
+
+    double Primeanneal::rejali_extension_probability(
+            const char *primer, const char *target_site) const {
+        if (!rejali_p_extend_enabled)
+            return 1.0;
+
+        const size_t primer_len = strlen(primer);
+        const size_t target_len = strlen(target_site);
+        const size_t overlap = std::min(primer_len, target_len);
+
+        // Align the 3' ends. PrimerSim address sites are primer identities
+        // stored in the same 5'->3' orientation, so equal characters denote
+        // a correctly paired primer/template base after reverse complementation.
+        const size_t distance =
+            terminal_match_distance(primer, target_site);
+
+        // Perfect terminal overlap, or a mismatch beyond the region measured
+        // by Rejali et al., receives no catalytic extension penalty.
+        if (distance == overlap || distance >= 10)
+            return 1.0;
+
+        // Geometric-mean relative extension rates for the eight mismatch
+        // types measured across position in the authors' 25-14 substrate.
+        // Values at 4 and 6 bases are pooled by isotonic regression because
+        // the final paper reports a monotonic position effect. Interpolation
+        // is linear in log(rate), matching the log scale of the measurements.
+        struct PositionRate { double distance; double relative_rate; };
+        static constexpr PositionRate position_rates[] = {
+            {0.0, 0.0004633221270574473},
+            {1.0, 0.005532856707153395},
+            {2.0, 0.07127021139924815},
+            {4.0, 0.2449747468305833},
+            {6.0, 0.2449747468305833},
+            {8.0, 0.5591302252800897},
+            {10.0, 0.6895983054607273},
+        };
+
+        double position_rate = position_rates[0].relative_rate;
+        for (size_t i = 1; i < sizeof(position_rates) / sizeof(position_rates[0]); ++i) {
+            if ((double)distance <= position_rates[i].distance) {
+                const double x0 = position_rates[i - 1].distance;
+                const double x1 = position_rates[i].distance;
+                const double fraction = ((double)distance - x0) / (x1 - x0);
+                const double log_rate =
+                    std::log(position_rates[i - 1].relative_rate) * (1.0 - fraction) +
+                    std::log(position_rates[i].relative_rate) * fraction;
+                position_rate = std::exp(log_rate);
+                break;
+            }
+        }
+
+        auto complement = [](char base) -> char {
+            switch (base) {
+                case 'A': return 'T';
+                case 'C': return 'G';
+                case 'G': return 'C';
+                case 'T': return 'A';
+                default: return 'N';
+            }
+        };
+
+        // The publication reports mismatch pairs as template-primer. The
+        // target_site sequence is the primer identity for that site, so its
+        // complement is the actual template base opposite the active primer.
+        const char template_base =
+            complement(target_site[target_len - 1 - distance]);
+        const char primer_base = primer[primer_len - 1 - distance];
+
+        // Terminal rates (nt/s/polymerase) from the same 25-14 substrate.
+        // Scaling by their eight-type geometric mean preserves the position
+        // curve while extending it to all 12 mismatch identities.
+        double type_rate = 0.07135160756684689;
+        if      (template_base == 'T' && primer_base == 'G') type_rate = 0.9600;
+        else if (template_base == 'G' && primer_base == 'T') type_rate = 0.6600;
+        else if (template_base == 'A' && primer_base == 'C') type_rate = 0.2600;
+        else if (template_base == 'C' && primer_base == 'A') type_rate = 0.2500;
+        else if (template_base == 'T' && primer_base == 'C') type_rate = 0.6100;
+        else if (template_base == 'C' && primer_base == 'T') type_rate = 0.1400;
+        else if (template_base == 'T' && primer_base == 'T') type_rate = 0.0490;
+        else if (template_base == 'G' && primer_base == 'G') type_rate = 0.1150;
+        else if (template_base == 'C' && primer_base == 'C') type_rate = 0.0180;
+        else if (template_base == 'A' && primer_base == 'A') type_rate = 0.0150;
+        else if (template_base == 'A' && primer_base == 'G') type_rate = 0.0029;
+        else if (template_base == 'G' && primer_base == 'A') type_rate = 0.0037;
+
+        static constexpr double position_type_geomean =
+            0.07135160756684689;
+        double probability = position_rate * type_rate / position_type_geomean;
+        probability = std::max(0.0, std::min(1.0, probability));
+        probability = std::pow(probability, rejali_p_extend_exponent);
+        return std::max(0.0, std::min(1.0, probability));
+    }
+
+    double Primeanneal::position_extension_probability(
+            const char *primer, const char *target_site) const {
+        if (!position_p_extend_enabled)
+            return 1.0;
+
+        const size_t overlap = std::min(strlen(primer), strlen(target_site));
+        const size_t distance =
+            terminal_match_distance(primer, target_site);
+        if (distance == overlap ||
+                (double)distance >= position_p_extend_cutoff) {
+            return 1.0;
+        }
+
+        const double scaled =
+            (double)distance / position_p_extend_cutoff;
+        return position_p_extend_floor +
+            (1.0 - position_p_extend_floor) *
+            std::pow(scaled, position_p_extend_exponent);
+    }
+
+    double Primeanneal::configured_extension_probability(
+            const char *primer, const char *target_site) const {
+        if (position_p_extend_enabled)
+            return position_extension_probability(primer, target_site);
+        return rejali_extension_probability(primer, target_site);
     }
 
     void Primeanneal::reverse_comp(const char *fwd, char *rc){
@@ -282,12 +415,17 @@ namespace primersim{
         eq.k[K_RX] = eq.address_k_conc_vec[bind_addr].dhds_K_primer_r_addr_frc_3p;
         eq.calc_cx();
         eq.calc_bound_concs();
-        //Remove bound primer from primer concentration
-        eq.c0[F] -= eq.c[FX];
-        eq.c0[R] -= eq.c[RX];
-        //Add to concentration of elongated strand
-        eq.address_k_conc_vec[i].fstrand_change[primerf][end5_rc] += eq.c[FX];
-        eq.address_k_conc_vec[i].fstrand_change[primerr][end5_rc] += eq.c[RX];
+        // Only the successfully extended fraction consumes primer and becomes
+        // product. The remainder dissociates during denaturation and returns
+        // to the primer pool for the next cycle.
+        Real extended_fx = eq.c[FX] *
+            eq.address_k_conc_vec[bind_addr].p_extend_primer_f_addr_frc;
+        Real extended_rx = eq.c[RX] *
+            eq.address_k_conc_vec[bind_addr].p_extend_primer_r_addr_frc;
+        eq.c0[F] -= extended_fx;
+        eq.c0[R] -= extended_rx;
+        eq.address_k_conc_vec[i].fstrand_change[primerf][end5_rc] += extended_fx;
+        eq.address_k_conc_vec[i].fstrand_change[primerr][end5_rc] += extended_rx;
 
         //F Strand Bindings
         eq.c0[X] = eq.address_k_conc_vec[i].fstrand[end5][end3];
@@ -295,12 +433,14 @@ namespace primersim{
         eq.k[K_RX] = eq.address_k_conc_vec[bind_addr].dhds_K_primer_r_addr_rrc_3p;
         eq.calc_cx();
         eq.calc_bound_concs();
-        //Remove bound primer from primer concentration
-        eq.c0[F] -= eq.c[FX];
-        eq.c0[R] -= eq.c[RX];
-        //Add to concentration of elongated strand
-        eq.address_k_conc_vec[i].rstrand_change[primerf][end5_rc] += eq.c[FX];
-        eq.address_k_conc_vec[i].rstrand_change[primerr][end5_rc] += eq.c[RX];
+        extended_fx = eq.c[FX] *
+            eq.address_k_conc_vec[bind_addr].p_extend_primer_f_addr_rrc;
+        extended_rx = eq.c[RX] *
+            eq.address_k_conc_vec[bind_addr].p_extend_primer_r_addr_rrc;
+        eq.c0[F] -= extended_fx;
+        eq.c0[R] -= extended_rx;
+        eq.address_k_conc_vec[i].rstrand_change[primerf][end5_rc] += extended_fx;
+        eq.address_k_conc_vec[i].rstrand_change[primerr][end5_rc] += extended_rx;
     }
 
     // Called 25 times per address per cycle from sim_pcr's inner loop.
@@ -377,6 +517,11 @@ namespace primersim{
         ta.dntp = dntp_conc;
         ta.temp = 273.15 + 55;
         const size_t N = pairings_in.size();
+        if (!address_p_extend_override.empty() &&
+                address_p_extend_override.size() != N) {
+            throw std::invalid_argument(
+                "address extension probability count must equal number of addresses");
+        }
         eq.address_k_conc_vec.resize(N);
         eq.last_nonspec_frc_total = 0.0;
         eq.last_nonspec_rrc_total = 0.0;
@@ -431,6 +576,13 @@ namespace primersim{
                 size_t b = (size_t)pi_b * 2 + kb_kind;
                 return this->dimer_3p_cache[a * M_total + b];
             };
+            auto resolved_seq = [this, &resolve](size_t pair_idx, int k) -> const char* {
+                int primer_idx, kind;
+                resolve(pair_idx, k, &primer_idx, &kind);
+                return kind == 0
+                    ? this->primer_pool[primer_idx].seq
+                    : this->primer_pool[primer_idx].rc;
+            };
 
             // Populate both total (any) and 3'-end-anchored (end1)
             // dh/ds values for every (primer_kind, addr_region) pair
@@ -463,6 +615,39 @@ namespace primersim{
             { const auto &p = cached_3p(addr, 0, i, 3); eq.address_k_conc_vec[i].dhds_primer_f_addr_rrc_3p[dh] = p.dh; eq.address_k_conc_vec[i].dhds_primer_f_addr_rrc_3p[ds] = p.ds; }
             { const auto &p = cached_3p(addr, 2, i, 1); eq.address_k_conc_vec[i].dhds_primer_r_addr_frc_3p[dh] = p.dh; eq.address_k_conc_vec[i].dhds_primer_r_addr_frc_3p[ds] = p.ds; }
             { const auto &p = cached_3p(addr, 2, i, 3); eq.address_k_conc_vec[i].dhds_primer_r_addr_rrc_3p[dh] = p.dh; eq.address_k_conc_vec[i].dhds_primer_r_addr_rrc_3p[ds] = p.ds; }
+
+            // Address sequences are primer identities. Comparing them in the
+            // same orientation gives the terminal mismatch run that the
+            // complementary template presents to each active primer.
+            const char *active_f = resolved_seq(addr, 0);
+            const char *active_r = resolved_seq(addr, 2);
+            const char *target_f = resolved_seq(i, 0);
+            const char *target_r = resolved_seq(i, 2);
+            eq.address_k_conc_vec[i].p_extend_primer_f_addr_frc =
+                (Real)configured_extension_probability(active_f, target_f);
+            eq.address_k_conc_vec[i].p_extend_primer_r_addr_frc =
+                (Real)configured_extension_probability(active_r, target_f);
+            eq.address_k_conc_vec[i].p_extend_primer_f_addr_rrc =
+                (Real)configured_extension_probability(active_f, target_r);
+            eq.address_k_conc_vec[i].p_extend_primer_r_addr_rrc =
+                (Real)configured_extension_probability(active_r, target_r);
+
+            // A direct address-level calibration override takes precedence
+            // over the sequence-derived Rejali values. All four productive
+            // primer/end combinations receive the same conditional
+            // probability for this target address.
+            if (!address_p_extend_override.empty()) {
+                const Real probability =
+                    (Real)address_p_extend_override.at(i);
+                eq.address_k_conc_vec[i].p_extend_primer_f_addr_frc =
+                    probability;
+                eq.address_k_conc_vec[i].p_extend_primer_r_addr_frc =
+                    probability;
+                eq.address_k_conc_vec[i].p_extend_primer_f_addr_rrc =
+                    probability;
+                eq.address_k_conc_vec[i].p_extend_primer_r_addr_rrc =
+                    probability;
+            }
         }
 
         // Hairpin energy is intramolecular and depends on the actual

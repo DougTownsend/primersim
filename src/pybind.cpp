@@ -15,6 +15,7 @@
 #include <vector>
 #include <string>
 #include <stdexcept>
+#include <cmath>
 
 #include "eq.hpp"
 
@@ -74,6 +75,56 @@ public:
     // so this is cheap to sweep. Negative = more stable.
     void set_3p_dh_offset(double dh) { pa_.dh_3p_offset = dh; }
     double get_3p_dh_offset() const { return pa_.dh_3p_offset; }
+
+    void set_rejali_p_extend(bool enabled, double exponent) {
+        if (!std::isfinite(exponent) || exponent < 0.0)
+            throw std::invalid_argument("P_extend exponent must be finite and >= 0");
+        pa_.rejali_p_extend_enabled = enabled;
+        pa_.rejali_p_extend_exponent = exponent;
+    }
+    bool get_rejali_p_extend_enabled() const {
+        return pa_.rejali_p_extend_enabled;
+    }
+    double get_rejali_p_extend_exponent() const {
+        return pa_.rejali_p_extend_exponent;
+    }
+    double rejali_extension_probability(
+            const std::string &primer, const std::string &target_site) const {
+        if (primer.empty() || target_site.empty())
+            throw std::invalid_argument("primer and target_site must be nonempty");
+        return pa_.rejali_extension_probability(
+            primer.c_str(), target_site.c_str());
+    }
+    void set_position_p_extend(
+            bool enabled, double cutoff, double exponent, double floor) {
+        if (!std::isfinite(cutoff) || cutoff <= 0.0)
+            throw std::invalid_argument("P_extend cutoff must be finite and > 0");
+        if (!std::isfinite(exponent) || exponent <= 0.0)
+            throw std::invalid_argument("P_extend exponent must be finite and > 0");
+        if (!std::isfinite(floor) || floor < 0.0 || floor > 1.0)
+            throw std::invalid_argument("P_extend floor must be finite and in [0, 1]");
+        pa_.position_p_extend_enabled = enabled;
+        pa_.position_p_extend_cutoff = cutoff;
+        pa_.position_p_extend_exponent = exponent;
+        pa_.position_p_extend_floor = floor;
+    }
+    double configured_extension_probability(
+            const std::string &primer, const std::string &target_site) const {
+        if (primer.empty() || target_site.empty())
+            throw std::invalid_argument("primer and target_site must be nonempty");
+        return pa_.configured_extension_probability(
+            primer.c_str(), target_site.c_str());
+    }
+    void set_address_p_extend(const std::vector<double> &probabilities) {
+        for (double probability : probabilities) {
+            if (!std::isfinite(probability) ||
+                    probability < 0.0 || probability > 1.0) {
+                throw std::invalid_argument(
+                    "address extension probabilities must be finite and in [0, 1]");
+            }
+        }
+        pa_.address_p_extend_override = probabilities;
+    }
 
     // --- Manual thermodynamic-cache control -------------------------------
     // Override the dH/dS the engine uses, so primersim can be driven by an
@@ -204,6 +255,23 @@ PYBIND11_MODULE(_core, m) {
              py::arg("mv"), py::arg("dv"), py::arg("dntp"))
         .def("set_3p_dh_offset", &Engine::set_3p_dh_offset, py::arg("dh"))
         .def("get_3p_dh_offset", &Engine::get_3p_dh_offset)
+        .def("set_rejali_p_extend", &Engine::set_rejali_p_extend,
+             py::arg("enabled"), py::arg("exponent") = 1.0)
+        .def("get_rejali_p_extend_enabled",
+             &Engine::get_rejali_p_extend_enabled)
+        .def("get_rejali_p_extend_exponent",
+             &Engine::get_rejali_p_extend_exponent)
+        .def("rejali_extension_probability",
+             &Engine::rejali_extension_probability,
+             py::arg("primer"), py::arg("target_site"))
+        .def("set_position_p_extend", &Engine::set_position_p_extend,
+             py::arg("enabled"), py::arg("cutoff"), py::arg("exponent"),
+             py::arg("floor") = 0.0)
+        .def("configured_extension_probability",
+             &Engine::configured_extension_probability,
+             py::arg("primer"), py::arg("target_site"))
+        .def("set_address_p_extend", &Engine::set_address_p_extend,
+             py::arg("probabilities"))
         .def("num_slots", &Engine::num_slots)
         .def("set_cache_total", &Engine::set_cache_total,
              py::arg("a"), py::arg("b"), py::arg("dh"), py::arg("ds"))

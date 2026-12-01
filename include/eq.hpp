@@ -181,6 +181,16 @@ namespace primersim{
             Real dhds_K_primer_r_addr_frc_3p;
             Real dhds_K_primer_f_addr_rrc_3p;
             Real dhds_K_primer_r_addr_rrc_3p;
+
+            // Conditional probability that a productively bound primer is
+            // extended. These correspond one-for-one to the four productive
+            // K values above. They default to 1 (legacy behavior); the
+            // optional Rejali model replaces them with an empirical penalty
+            // based on the nearest 3' mismatch.
+            Real p_extend_primer_f_addr_frc;
+            Real p_extend_primer_r_addr_frc;
+            Real p_extend_primer_f_addr_rrc;
+            Real p_extend_primer_r_addr_rrc;
     };
 
     class EQ{
@@ -282,6 +292,25 @@ namespace primersim{
             // time (no cache rebuild); negative values stabilize. Default 0.
             double dh_3p_offset = 0.0;
 
+            // Optional empirical extension gate based on Rejali, Moric, and
+            // Wittwer (Clin Chem 2018;64:801-809). The legacy simulator
+            // assumes every productively bound primer extends; therefore this
+            // model is disabled by default. The exponent is a sensitivity
+            // parameter: 1 uses the measured relative-rate mapping directly,
+            // 0 removes the penalty, and values between 0 and 1 soften it.
+            bool rejali_p_extend_enabled = false;
+            double rejali_p_extend_exponent = 1.0;
+            bool position_p_extend_enabled = false;
+            double position_p_extend_cutoff = 10.0;
+            double position_p_extend_exponent = 1.0;
+            double position_p_extend_floor = 0.0;
+
+            // Optional direct per-address extension probabilities. This is
+            // primarily useful for calibration/sensitivity sweeps. An empty
+            // vector disables the override; otherwise entry i replaces all
+            // four extension probabilities for address i.
+            std::vector<double> address_p_extend_override;
+
         public:
             Primeanneal();
             ~Primeanneal();
@@ -344,6 +373,13 @@ namespace primersim{
             void update_strand_concs(EQ &eq, int i, int addr, const std::vector<double> &temp_c_profile, int cycle, int end5, int end3);
             void calc_strand_bindings(EQ &eq, const std::vector<double> &temp_c_profile, int i, int cycle, int addr, int end5, int end3,
                                        Real &nonspec_total, Real &sum_f_weighted, Real &sum_r_weighted);
+            // Empirical probability of extension for a primer and binding
+            // site written in the same 5'->3' identity orientation. Only the
+            // nearest mismatch to the 3' end is used; additional mismatches
+            // are already represented in the thermodynamic binding model.
+            double rejali_extension_probability(const char *primer, const char *target_site) const;
+            double position_extension_probability(const char *primer, const char *target_site) const;
+            double configured_extension_probability(const char *primer, const char *target_site) const;
             double dhds_to_eq_const(ThalReal dhds[2], double temp_c);
             // Worker for eval_addresses: pulls pair indices off
             // address_index and stores each sim_pcr ratio into
