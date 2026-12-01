@@ -364,12 +364,31 @@ namespace primersim{
             // rstrand[0][0] = address_conc[i] for each address instead of
             // a uniform dna_conc/N split. If final_concs is non-NULL it is
             // filled (item 9) with total_f_conc+total_r_conc per address.
-            double sim_pcr(const std::vector<pairing> &pairings_in, const char *out_filename, unsigned int addr, unsigned int pcr_cycles, const std::vector<double> &temp_c_profile, const std::vector<double> &address_conc, double primer_f_conc, double primer_r_conc, double mv_conc, double dv_conc, double dntp_conc, bool log_cycles, std::vector<double> *final_concs = nullptr);
+            double sim_pcr(const std::vector<pairing> &pairings_in, const char *out_filename, unsigned int addr, unsigned int pcr_cycles, const std::vector<double> &temp_c_profile, const std::vector<double> &address_conc, double primer_f_conc, double primer_r_conc, double mv_conc, double dv_conc, double dntp_conc, bool log_cycles, std::vector<double> *final_concs = nullptr,
+                           // Per-address P_extend override for THIS pairing
+                           // set (nullptr = use address_p_extend_override).
+                           const std::vector<double> *p_override = nullptr,
+                           // If non-NULL, receives c[F], c[R] (free primer
+                           // after each cycle's solve_eq), interleaved.
+                           std::vector<double> *free_primer_trace = nullptr);
             // Batch entry point (item 3): sim_pcr over every address in
             // parallel across `threads` workers, returning the ratio
             // vector and the N×N final-concentration matrix (row a =
             // address a's run).
             void sim_all(const std::vector<pairing> &pairings_in, unsigned int pcr_cycles, const std::vector<double> &temp_c_profile, const std::vector<double> &address_conc, double primer_f_conc, double primer_r_conc, double mv_conc, double dv_conc, double dntp_conc, unsigned int threads, std::vector<double> *ratios_out, std::vector<std::vector<double>> *conc_matrix_out);
+            // Closed-form prediction of sim_all (see sim.cpp). Writes the
+            // predicted ratio for each requested row (empty rows = all
+            // addresses) and the rows.size() x N row-major weight matrix:
+            // weights[r*N + i] = final conc of address i / final target conc
+            // in the run of address rows[r]; ratio = 1 / row sum.
+            void predict_all(const std::vector<pairing> &pairings_in, unsigned int pcr_cycles, const std::vector<double> &temp_c_profile, const std::vector<double> &address_conc, double primer_f_conc, double primer_r_conc, double mv_conc, double dv_conc, double dntp_conc, unsigned int threads, const std::vector<size_t> &rows, std::vector<double> *ratios_out, std::vector<double> *weights_out);
+            // Fill one address_k_conc entry (dH/dS + P_extend) for active
+            // address `addr` against address `i`.
+            void fill_address_k(address_k_conc &kc, const std::vector<pairing> &pairings_in, size_t addr, size_t i, const std::vector<double> &ovr);
+            // Per-cycle K caches for one address_k_conc entry at tc (deg C).
+            void compute_cycle_K(address_k_conc &kc, double tc);
+            // 3'-anchored K including dh_3p_offset (0 for non-finite input).
+            Real productive_K(const ThalReal v[2], double tc);
             void update_strand_concs(EQ &eq, int i, int addr, const std::vector<double> &temp_c_profile, int cycle, int end5, int end3);
             void calc_strand_bindings(EQ &eq, const std::vector<double> &temp_c_profile, int i, int cycle, int addr, int end5, int end3,
                                        Real &nonspec_total, Real &sum_f_weighted, Real &sum_r_weighted);

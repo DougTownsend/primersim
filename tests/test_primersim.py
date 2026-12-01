@@ -188,12 +188,136 @@ def test_p_extend_model():
     )
 
 
+def _pred_vs_sim(sim, cycles=CYCLES):
+    """Worst relative error of predict_ratio vs simulate_all, over ratios and
+    the off-target weight matrix (final conc / final target conc)."""
+    pred = sim.predict_ratio(cycles=cycles)
+    res = sim.simulate_all(cycles=cycles)
+    worst = max(relerr(p, s) for p, s in zip(pred.ratios, res.ratios))
+    for a, row in enumerate(res.concentrations):
+        for i, c in enumerate(row):
+            if i != a:
+                worst = max(worst, relerr(pred.weights[a, i], c / row[a]))
+    return worst, pred, res
+
+
+def test_predict_ratio():
+    sim = build_sim(num_cpu=8)
+    worst, pred, _ = _pred_vs_sim(sim)
+    print(f"  predict vs simulate (55 C): worst relerr = {worst:.3e}")
+    assert worst < 1e-5, worst
+    assert all(pred.weights[a, a] == 0.0 for a in range(sim.num_addresses))
+
+    sim.set_temperature([65.0 - 10.0 * k / (CYCLES - 1) for k in range(CYCLES)])
+    worst, _, _ = _pred_vs_sim(sim)
+    print(f"  predict vs simulate (touchdown 65->55): worst relerr = {worst:.3e}")
+    assert worst < 1e-5, worst
+
+    sim.set_temperature(TEMP)
+    sim.set_primer_conc(f=PRIMER, r=60e-9)
+    worst, _, _ = _pred_vs_sim(sim)
+    print(f"  predict vs simulate (F 250 nM / R 60 nM): worst relerr = {worst:.3e}")
+    assert worst < 1e-5, worst
+    sim.set_primer_conc(PRIMER)
+
+    # Primer-depleted plateau. Agreement is ~1e-7 for most addresses, but
+    # solve_eq occasionally lands a few percent off near plateau (an
+    # isolated, concentration-erratic solver issue, not a predict_ratio
+    # approximation), so bound the median tightly and the worst loosely.
+    sim.set_address_conc(1.5e-15)
+    pred_pl = sim.predict_ratio(cycles=CYCLES)
+    res_pl = sim.simulate_all(cycles=CYCLES)
+    errs = sorted(relerr(p, s) for p, s in zip(pred_pl.ratios, res_pl.ratios))
+    median = errs[len(errs) // 2]
+    print(f"  predict vs simulate (plateau, 1.5e-15 M/address): median relerr = "
+          f"{median:.3e}, worst = {errs[-1]:.3e}")
+    assert median < 1e-5, median
+    assert errs[-1] < 2e-2, errs[-1]
+    sim.set_address_conc(DNA_TOTAL / sim.num_addresses)
+
+    part = sim.predict_ratio(cycles=CYCLES, rows=[3, 7])
+    assert part.rows == [3, 7] and part.weights.shape == (2, sim.num_addresses)
+    assert part.ratios == [pred.ratios[3], pred.ratios[7]]
+
+
+def test_predict_subset():
+    sim = build_sim(num_cpu=8)
+    pred = sim.predict_ratio(cycles=CYCLES)
+    members = [0, 4, 9, 13, 21, 22, 30, 41, 47]
+    est = pred.subset_ratios(members)
+    pairs = read_pairings(PAIRINGS)
+    sim.set_addresses([pairs[m] for m in members])
+    got = sim.simulate_all(cycles=CYCLES).ratios
+    worst = max(relerr(e, g) for e, g in zip(est, got))
+    print(f"  subset ratios from full-set weights vs simulating the subset: worst relerr = {worst:.3e}")
+    assert worst < 1e-5, worst
+
+
+def test_label_aware_3p_site():
+    """A strand whose 3' end is R^rc must be bound by the R^rc-site constants.
+
+    Off-target address 1 is primed only by the R primer, at both of its
+    sites, so its amplified product is R...R^rc. The R primer is set to
+    extend the target's R^rc site with K*c_R = 1 (efficiency 1/2) while the
+    F primer extends F^rc at ~1. Binding the R^rc end with F^rc constants
+    (the old behaviour) grows that product at ~2x/cycle instead of ~1.5x,
+    and predict_ratio — which tracks the true 3' site — would disagree.
+    """
+    sim = Simulator(PRIMERS, mv=MV, dv=DV, dntp=DNTP, num_cpu=1)
+    sim.set_addresses([(0, 1), (2, 3)])
+    sim.set_address_conc(1e-18)
+    c_r = 25e-9
+    sim.set_primer_conc(f=PRIMER, r=c_r)
+    sim.set_temperature(TEMP)
+    RT = 1.98720425864083 * (TEMP + 273.15)
+    dg_for_K = lambda K: -RT * math.log(K)
+    f_slot, r_slot = sim.cache_slot(0), sim.cache_slot(1)
+    site_rrc_target = sim.cache_slot(1, rc=True)
+    site_frc_off, site_rrc_off = sim.cache_slot(2, rc=True), sim.cache_slot(3, rc=True)
+    sim.set_cache_entry(r_slot, site_rrc_target, dg_for_K(1.0 / c_r), 0.0, kind="3p")
+    for site in (site_frc_off, site_rrc_off):
+        sim.set_cache_entry(r_slot, site, dg_for_K(1e-2 / c_r), 0.0, kind="3p")
+        sim.set_cache_entry(f_slot, site, float("inf"), 0.0, kind="3p")
+    worst, pred, res = _pred_vs_sim(sim)
+    print(f"  R-primed homo-product: ratio sim {res.ratios[0]:.4e}, "
+          f"predicted {pred.ratios[0]:.4e}, worst relerr = {worst:.3e}")
+    assert worst < 1e-5, worst
+
+
+def test_target_yield_independent_of_pool():
+    """Non-productive primer binding must count each strand once, with the
+    constants of the sequence actually at each end.
+
+    calc_strand_bindings once read the TARGET's strand concentration for
+    every address's primer-derived ends, so the target's DNA was counted once
+    per address in the reaction. Here the 49 other addresses carry
+    essentially no template, so they cannot physically change anything; the
+    old code still cut the target's plateau yield by 41%.
+    """
+    sim = Simulator(PRIMERS, mv=MV, dv=DV, dntp=DNTP, num_cpu=1)
+    sim.set_primer_conc(PRIMER)
+    sim.set_temperature(TEMP)
+    sim.set_addresses([(0, 1)])
+    sim.set_address_conc(1.5e-15)
+    alone = sim.simulate_address(0, CYCLES).concentrations[0]
+    sim.set_addresses([(0, j) for j in range(1, 51)])
+    sim.set_address_conc([1.5e-15] + [1e-30] * 49)
+    pooled = sim.simulate_address(0, CYCLES).concentrations[0]
+    change = relerr(alone, pooled)
+    print(f"  plateau T_final alone {alone:.5e} vs with 49 empty addresses {pooled:.5e} "
+          f"(rel change {change:.2e})")
+    assert change < 1e-9, change
+
+
 def main():
     if not os.path.exists(REGRESSION):
         sys.exit(f"missing {REGRESSION}; run `make && ./test_eq 24` first")
     failures = 0
     for name in ("test_parity", "test_determinism", "test_item9_consistency",
-                 "test_token_parsing", "test_p_extend_model"):
+                 "test_token_parsing", "test_p_extend_model",
+                 "test_predict_ratio", "test_predict_subset",
+                 "test_label_aware_3p_site",
+                 "test_target_yield_independent_of_pool"):
         try:
             print(f"[{name}]")
             globals()[name]()

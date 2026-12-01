@@ -408,20 +408,32 @@ namespace primersim{
         // remaining total - 3p interaction stays as bound nonspec and
         // is accounted for via the K_nonamp path in
         // calc_strand_bindings.
+        //
+        // The binding site is the sequence actually at the strand's 3'
+        // end. An unconverted end (end3 == addr_end) is the strand's
+        // native site: F^rc for an R-strand, R^rc for an F-strand. A
+        // converted end carries the complement of whichever primer made
+        // the template's 5' end, so it is F^rc (primerfrc) or R^rc
+        // (primerrrc) independent of strand orientation — e.g. an R-strand
+        // copied from an R-primed template ends in R^rc and must be bound
+        // with the R^rc-site constants, not the F^rc ones.
+        const address_k_conc &kb = eq.address_k_conc_vec[bind_addr];
+        const bool r_site_is_rrc = (end3 == primerrrc);  // default: frc
+        const bool f_site_is_frc = (end3 == primerfrc);  // default: rrc
 
         //R strand bindings
         eq.c0[X] = eq.address_k_conc_vec[i].rstrand[end5][end3];
-        eq.k[K_FX] = eq.address_k_conc_vec[bind_addr].dhds_K_primer_f_addr_frc_3p;
-        eq.k[K_RX] = eq.address_k_conc_vec[bind_addr].dhds_K_primer_r_addr_frc_3p;
+        eq.k[K_FX] = r_site_is_rrc ? kb.dhds_K_primer_f_addr_rrc_3p : kb.dhds_K_primer_f_addr_frc_3p;
+        eq.k[K_RX] = r_site_is_rrc ? kb.dhds_K_primer_r_addr_rrc_3p : kb.dhds_K_primer_r_addr_frc_3p;
         eq.calc_cx();
         eq.calc_bound_concs();
         // Only the successfully extended fraction consumes primer and becomes
         // product. The remainder dissociates during denaturation and returns
         // to the primer pool for the next cycle.
         Real extended_fx = eq.c[FX] *
-            eq.address_k_conc_vec[bind_addr].p_extend_primer_f_addr_frc;
+            (r_site_is_rrc ? kb.p_extend_primer_f_addr_rrc : kb.p_extend_primer_f_addr_frc);
         Real extended_rx = eq.c[RX] *
-            eq.address_k_conc_vec[bind_addr].p_extend_primer_r_addr_frc;
+            (r_site_is_rrc ? kb.p_extend_primer_r_addr_rrc : kb.p_extend_primer_r_addr_frc);
         eq.c0[F] -= extended_fx;
         eq.c0[R] -= extended_rx;
         eq.address_k_conc_vec[i].fstrand_change[primerf][end5_rc] += extended_fx;
@@ -429,14 +441,14 @@ namespace primersim{
 
         //F Strand Bindings
         eq.c0[X] = eq.address_k_conc_vec[i].fstrand[end5][end3];
-        eq.k[K_FX] = eq.address_k_conc_vec[bind_addr].dhds_K_primer_f_addr_rrc_3p;
-        eq.k[K_RX] = eq.address_k_conc_vec[bind_addr].dhds_K_primer_r_addr_rrc_3p;
+        eq.k[K_FX] = f_site_is_frc ? kb.dhds_K_primer_f_addr_frc_3p : kb.dhds_K_primer_f_addr_rrc_3p;
+        eq.k[K_RX] = f_site_is_frc ? kb.dhds_K_primer_r_addr_frc_3p : kb.dhds_K_primer_r_addr_rrc_3p;
         eq.calc_cx();
         eq.calc_bound_concs();
         extended_fx = eq.c[FX] *
-            eq.address_k_conc_vec[bind_addr].p_extend_primer_f_addr_rrc;
+            (f_site_is_frc ? kb.p_extend_primer_f_addr_frc : kb.p_extend_primer_f_addr_rrc);
         extended_rx = eq.c[RX] *
-            eq.address_k_conc_vec[bind_addr].p_extend_primer_r_addr_rrc;
+            (f_site_is_frc ? kb.p_extend_primer_r_addr_frc : kb.p_extend_primer_r_addr_rrc);
         eq.c0[F] -= extended_fx;
         eq.c0[R] -= extended_rx;
         eq.address_k_conc_vec[i].rstrand_change[primerf][end5_rc] += extended_fx;
@@ -479,35 +491,211 @@ namespace primersim{
         // K_nonamp = K_total − K_3p for 3'-end bindings (the residual
         // non-productive portion; the productive K_3p portion drives
         // extension separately via update_strand_concs).
-        const auto &K_i        = eq.address_k_conc_vec[i].tmp_dhds_K;
-        const auto &K_i_nonamp = eq.address_k_conc_vec[i].tmp_dhds_K_nonamp;
+        //
+        // Every term is a strand OF ADDRESS i. Which address's constants
+        // apply depends on the end: a native end (label 0) carries address
+        // i's own sequence, while a primer-derived end carries the active
+        // (target) primer's sequence and so binds with the target's
+        // constants — hence K from bind_addr5 / bind_addr3, concentration
+        // from i. (Reading the concentration from bind_addr instead would
+        // count the target's strands once per address in the reaction.)
+        const auto &K5        = eq.address_k_conc_vec[bind_addr5].tmp_dhds_K;
+        const auto &K3_nonamp = eq.address_k_conc_vec[bind_addr3].tmp_dhds_K_nonamp;
 
         // Reverse strand bindings
         // 5' R -> R Strand -> FRC 3'
         nonspec_total += eq.address_k_conc_vec[i].rstrand[end5][end3];
-        sum_f_weighted += eq.address_k_conc_vec[bind_addr5].rstrand[end5][end3] * K_i[0][binding_end5];
-        sum_r_weighted += eq.address_k_conc_vec[bind_addr5].rstrand[end5][end3] * K_i[1][binding_end5];
+        sum_f_weighted += eq.address_k_conc_vec[i].rstrand[end5][end3] * K5[0][binding_end5];
+        sum_r_weighted += eq.address_k_conc_vec[i].rstrand[end5][end3] * K5[1][binding_end5];
 
         // 3' Binding (non-amp portion only — amp drives extension)
         nonspec_total += eq.address_k_conc_vec[i].rstrand[end5][end3];
-        sum_f_weighted += eq.address_k_conc_vec[bind_addr3].rstrand[end5][end3] * K_i_nonamp[0][binding_end3];
-        sum_r_weighted += eq.address_k_conc_vec[bind_addr3].rstrand[end5][end3] * K_i_nonamp[1][binding_end3];
+        sum_f_weighted += eq.address_k_conc_vec[i].rstrand[end5][end3] * K3_nonamp[0][binding_end3];
+        sum_r_weighted += eq.address_k_conc_vec[i].rstrand[end5][end3] * K3_nonamp[1][binding_end3];
 
 
         if (end5 == 0) binding_end5 = 0; //Address F
         if (end3 == 0) binding_end3 = 3; //Address RRC
         // 5' F -> F Strand -> RRC 3'
         nonspec_total += eq.address_k_conc_vec[i].fstrand[end5][end3];
-        sum_f_weighted += eq.address_k_conc_vec[bind_addr5].fstrand[end5][end3] * K_i[0][binding_end5];
-        sum_r_weighted += eq.address_k_conc_vec[bind_addr5].fstrand[end5][end3] * K_i[1][binding_end5];
+        sum_f_weighted += eq.address_k_conc_vec[i].fstrand[end5][end3] * K5[0][binding_end5];
+        sum_r_weighted += eq.address_k_conc_vec[i].fstrand[end5][end3] * K5[1][binding_end5];
 
         // 3' Binding (non-amp portion only — amp drives extension)
         nonspec_total += eq.address_k_conc_vec[i].fstrand[end5][end3];
-        sum_f_weighted += eq.address_k_conc_vec[bind_addr3].fstrand[end5][end3] * K_i_nonamp[0][binding_end3];
-        sum_r_weighted += eq.address_k_conc_vec[bind_addr3].fstrand[end5][end3] * K_i_nonamp[1][binding_end3];
+        sum_f_weighted += eq.address_k_conc_vec[i].fstrand[end5][end3] * K3_nonamp[0][binding_end3];
+        sum_r_weighted += eq.address_k_conc_vec[i].fstrand[end5][end3] * K3_nonamp[1][binding_end3];
     }
 
-    double Primeanneal::sim_pcr(const std::vector<pairing> &pairings_in, const char *out_filename, unsigned int addr, unsigned int pcr_cycles, const std::vector<double> &temp_c_profile, const std::vector<double> &address_conc, double primer_f_conc, double primer_r_conc, double mv_conc, double dv_conc, double dntp_conc, bool log_cycles, std::vector<double> *final_concs){
+    // Populate one address_k_conc entry: dH/dS for every (active-primer x
+    // address-i region) interaction of run `addr`, plus the conditional
+    // extension probabilities. `ovr` is the per-address P_extend override
+    // (empty = none) indexed like pairings_in. Pure function of the shared
+    // read-only caches, so it is safe to call concurrently.
+    void Primeanneal::fill_address_k(address_k_conc &kc, const std::vector<pairing> &pairings_in, size_t addr, size_t i, const std::vector<double> &ovr){
+        // Read pre-computed dh/ds values from the two caches. The
+        // caches are keyed by primer (not pairing), so we map
+        // (pair_idx, address_kind ∈ {0=f, 1=f_rc, 2=r, 3=r_rc}) to
+        // (primer_idx, primer_kind ∈ {0=seq, 1=rc}) using the
+        // current pairings. The (ka & 1) ^ rc_flag XOR handles the
+        // case where a slot already holds the RC of its canonical
+        // primer (pa.f_rc / pa.r_rc = true).
+        //
+        // dimer_cache is symmetric/triangular → swap to a <= b
+        // before indexing.
+        // dimer_3p_cache is asymmetric (thal_end1 anchors seq1's
+        // 3' end). The simulator's convention is "primer in seq1
+        // / a_pair=addr, strand in seq2 / b_pair=i", so we never
+        // swap here.
+        const size_t M_total = 2 * primer_pool.size();
+        auto resolve = [&pairings_in](size_t pair_idx, int k, int *pi_out, int *kind_out) {
+            const auto &pp = pairings_in[pair_idx];
+            bool is_r = (k & 2) != 0;
+            *pi_out   = is_r ? pp.r_idx : pp.f_idx;
+            *kind_out = (k & 1) ^ (int)(is_r ? pp.r_rc : pp.f_rc);
+        };
+        auto cached = [this, &resolve, M_total](size_t a_pair, int ka, size_t b_pair, int kb) -> const dh_ds_cache_entry& {
+            int pi_a, pi_b, ka_kind, kb_kind;
+            resolve(a_pair, ka, &pi_a, &ka_kind);
+            resolve(b_pair, kb, &pi_b, &kb_kind);
+            size_t a = (size_t)pi_a * 2 + ka_kind;
+            size_t b = (size_t)pi_b * 2 + kb_kind;
+            if (a > b) std::swap(a, b);
+            return this->dimer_cache[a * (2*M_total - a - 1) / 2 + b];
+        };
+        auto cached_3p = [this, &resolve, M_total](size_t a_pair, int ka, size_t b_pair, int kb) -> const dh_ds_cache_entry& {
+            int pi_a, pi_b, ka_kind, kb_kind;
+            resolve(a_pair, ka, &pi_a, &ka_kind);
+            resolve(b_pair, kb, &pi_b, &kb_kind);
+            size_t a = (size_t)pi_a * 2 + ka_kind;
+            size_t b = (size_t)pi_b * 2 + kb_kind;
+            return this->dimer_3p_cache[a * M_total + b];
+        };
+        auto resolved_seq = [this, &resolve](size_t pair_idx, int k) -> const char* {
+            int primer_idx, kind;
+            resolve(pair_idx, k, &primer_idx, &kind);
+            return kind == 0
+                ? this->primer_pool[primer_idx].seq
+                : this->primer_pool[primer_idx].rc;
+        };
+
+        // Populate both total (any) and 3'-end-anchored (end1)
+        // dh/ds values for every (primer_kind, addr_region) pair
+        // touched by this address.
+        for (int ii = 0; ii < 2; ii++){
+            for (int jj = 0; jj < 4; jj++){
+                const auto &p   = cached   (addr, ii, i, jj);
+                const auto &p3p = cached_3p(addr, ii, i, jj);
+                kc.tmp_dhds   [ii][jj][dh] = p.dh;
+                kc.tmp_dhds   [ii][jj][ds] = p.ds;
+                kc.tmp_dhds_3p[ii][jj][dh] = p3p.dh;
+                kc.tmp_dhds_3p[ii][jj][ds] = p3p.ds;
+            }
+        }
+
+        // Map: addresses[].get_seq() returns f at 0, f_rc at 1, r at 2, r_rc at 3.
+        { const auto &p = cached(addr, 0, i, 0); kc.dhds_primer_f_addr_f[dh]   = p.dh; kc.dhds_primer_f_addr_f[ds]   = p.ds; }
+        { const auto &p = cached(addr, 0, i, 1); kc.dhds_primer_f_addr_frc[dh] = p.dh; kc.dhds_primer_f_addr_frc[ds] = p.ds; }
+        { const auto &p = cached(addr, 0, i, 2); kc.dhds_primer_f_addr_r[dh]   = p.dh; kc.dhds_primer_f_addr_r[ds]   = p.ds; }
+        { const auto &p = cached(addr, 0, i, 3); kc.dhds_primer_f_addr_rrc[dh] = p.dh; kc.dhds_primer_f_addr_rrc[ds] = p.ds; }
+        { const auto &p = cached(addr, 2, i, 0); kc.dhds_primer_r_addr_f[dh]   = p.dh; kc.dhds_primer_r_addr_f[ds]   = p.ds; }
+        { const auto &p = cached(addr, 2, i, 1); kc.dhds_primer_r_addr_frc[dh] = p.dh; kc.dhds_primer_r_addr_frc[ds] = p.ds; }
+        { const auto &p = cached(addr, 2, i, 2); kc.dhds_primer_r_addr_r[dh]   = p.dh; kc.dhds_primer_r_addr_r[ds]   = p.ds; }
+        { const auto &p = cached(addr, 2, i, 3); kc.dhds_primer_r_addr_rrc[dh] = p.dh; kc.dhds_primer_r_addr_rrc[ds] = p.ds; }
+
+        // 3p variants of the four productive (frc, rrc) specific
+        // bindings — only the 3'-end-anchored portion drives
+        // extension in update_strand_concs.
+        { const auto &p = cached_3p(addr, 0, i, 1); kc.dhds_primer_f_addr_frc_3p[dh] = p.dh; kc.dhds_primer_f_addr_frc_3p[ds] = p.ds; }
+        { const auto &p = cached_3p(addr, 0, i, 3); kc.dhds_primer_f_addr_rrc_3p[dh] = p.dh; kc.dhds_primer_f_addr_rrc_3p[ds] = p.ds; }
+        { const auto &p = cached_3p(addr, 2, i, 1); kc.dhds_primer_r_addr_frc_3p[dh] = p.dh; kc.dhds_primer_r_addr_frc_3p[ds] = p.ds; }
+        { const auto &p = cached_3p(addr, 2, i, 3); kc.dhds_primer_r_addr_rrc_3p[dh] = p.dh; kc.dhds_primer_r_addr_rrc_3p[ds] = p.ds; }
+
+        // Address sequences are primer identities. Comparing them in the
+        // same orientation gives the terminal mismatch run that the
+        // complementary template presents to each active primer.
+        const char *active_f = resolved_seq(addr, 0);
+        const char *active_r = resolved_seq(addr, 2);
+        const char *target_f = resolved_seq(i, 0);
+        const char *target_r = resolved_seq(i, 2);
+        kc.p_extend_primer_f_addr_frc =
+            (Real)configured_extension_probability(active_f, target_f);
+        kc.p_extend_primer_r_addr_frc =
+            (Real)configured_extension_probability(active_r, target_f);
+        kc.p_extend_primer_f_addr_rrc =
+            (Real)configured_extension_probability(active_f, target_r);
+        kc.p_extend_primer_r_addr_rrc =
+            (Real)configured_extension_probability(active_r, target_r);
+
+        // A direct address-level calibration override takes precedence
+        // over the sequence-derived Rejali values. All four productive
+        // primer/end combinations receive the same conditional
+        // probability for this target address.
+        if (!ovr.empty()) {
+            const Real probability =
+                (Real)ovr.at(i);
+            kc.p_extend_primer_f_addr_frc =
+                probability;
+            kc.p_extend_primer_r_addr_frc =
+                probability;
+            kc.p_extend_primer_f_addr_rrc =
+                probability;
+            kc.p_extend_primer_r_addr_rrc =
+                probability;
+        }
+    }
+
+    // Per-cycle K caches for one address entry at anneal temperature tc:
+    // total, 3'-anchored (with dh_3p_offset) and non-amplifying K for every
+    // (primer, region), plus the four productive-site K values used by
+    // update_strand_concs.
+    void Primeanneal::compute_cycle_K(address_k_conc &kc, double tc){
+        auto safe_K = [this](ThalReal v[2], double tc_) -> Real {
+            if (!std::isfinite((double)v[0]) || !std::isfinite((double)v[1])) return 0.0;
+            return (Real)this->dhds_to_eq_const(v, tc_);
+        };
+        // 3'-binding K with the constant enthalpy offset that models the
+        // extra stability the polymerase provides at the primer-template
+        // 3' junction. Added to dH only (entropy unchanged). The
+        // non-amplifying remainder (tmp_dhds_K_nonamp) below is formed
+        // from the RAW 3' dh/ds, so this offset stabilizes ONLY the
+        // productive/extending complex, not the non-amp portion.
+        auto safe_K_3p = [this](ThalReal v[2], double tc_) -> Real {
+            if (!std::isfinite((double)v[0]) || !std::isfinite((double)v[1])) return 0.0;
+            ThalReal vv[2] = { (ThalReal)(v[0] + this->dh_3p_offset), v[1] };
+            return (Real)this->dhds_to_eq_const(vv, tc_);
+        };
+        for (int p = 0; p < 2; p++) {
+            for (int e = 0; e < 4; e++) {
+                kc.tmp_dhds_K   [p][e] = safe_K(kc.tmp_dhds   [p][e], tc);
+                kc.tmp_dhds_K_3p[p][e] = safe_K_3p(kc.tmp_dhds_3p[p][e], tc);
+                bool finite_total = std::isfinite((double)kc.tmp_dhds[p][e][dh])
+                                 && std::isfinite((double)kc.tmp_dhds[p][e][ds]);
+                bool finite_3p    = std::isfinite((double)kc.tmp_dhds_3p[p][e][dh])
+                                 && std::isfinite((double)kc.tmp_dhds_3p[p][e][ds]);
+                if (!finite_total) {
+                    kc.tmp_dhds_K_nonamp[p][e] = 0.0;       // no binding at all
+                } else if (!finite_3p) {
+                    kc.tmp_dhds_K_nonamp[p][e] = kc.tmp_dhds_K[p][e];  // total binding all non-amp
+                } else if (kc.tmp_dhds[p][e][dh] == kc.tmp_dhds_3p[p][e][dh] &&
+                           kc.tmp_dhds[p][e][ds] == kc.tmp_dhds_3p[p][e][ds]) {
+                    kc.tmp_dhds_K_nonamp[p][e] = 0.0;       // total IS the 3p alignment
+                } else {
+                    ThalReal nonamp[2] = {
+                        (ThalReal)(kc.tmp_dhds[p][e][dh] - kc.tmp_dhds_3p[p][e][dh]),
+                        (ThalReal)(kc.tmp_dhds[p][e][ds] - kc.tmp_dhds_3p[p][e][ds]),
+                    };
+                    kc.tmp_dhds_K_nonamp[p][e] = dhds_to_eq_const(nonamp, tc);
+                }
+            }
+        }
+        kc.dhds_K_primer_f_addr_frc_3p = safe_K_3p(kc.dhds_primer_f_addr_frc_3p, tc);
+        kc.dhds_K_primer_r_addr_frc_3p = safe_K_3p(kc.dhds_primer_r_addr_frc_3p, tc);
+        kc.dhds_K_primer_f_addr_rrc_3p = safe_K_3p(kc.dhds_primer_f_addr_rrc_3p, tc);
+        kc.dhds_K_primer_r_addr_rrc_3p = safe_K_3p(kc.dhds_primer_r_addr_rrc_3p, tc);
+    }
+
+    double Primeanneal::sim_pcr(const std::vector<pairing> &pairings_in, const char *out_filename, unsigned int addr, unsigned int pcr_cycles, const std::vector<double> &temp_c_profile, const std::vector<double> &address_conc, double primer_f_conc, double primer_r_conc, double mv_conc, double dv_conc, double dntp_conc, bool log_cycles, std::vector<double> *final_concs, const std::vector<double> *p_override, std::vector<double> *free_primer_trace){
         EQ eq;
         thal_args ta;
         thal_results o;
@@ -517,8 +705,9 @@ namespace primersim{
         ta.dntp = dntp_conc;
         ta.temp = 273.15 + 55;
         const size_t N = pairings_in.size();
-        if (!address_p_extend_override.empty() &&
-                address_p_extend_override.size() != N) {
+        const std::vector<double> &ovr =
+            p_override ? *p_override : address_p_extend_override;
+        if (!ovr.empty() && ovr.size() != N) {
             throw std::invalid_argument(
                 "address extension probability count must equal number of addresses");
         }
@@ -538,116 +727,7 @@ namespace primersim{
                 }
             }
 
-            // Read pre-computed dh/ds values from the two caches. The
-            // caches are keyed by primer (not pairing), so we map
-            // (pair_idx, address_kind ∈ {0=f, 1=f_rc, 2=r, 3=r_rc}) to
-            // (primer_idx, primer_kind ∈ {0=seq, 1=rc}) using the
-            // current pairings. The (ka & 1) ^ rc_flag XOR handles the
-            // case where a slot already holds the RC of its canonical
-            // primer (pa.f_rc / pa.r_rc = true).
-            //
-            // dimer_cache is symmetric/triangular → swap to a <= b
-            // before indexing.
-            // dimer_3p_cache is asymmetric (thal_end1 anchors seq1's
-            // 3' end). The simulator's convention is "primer in seq1
-            // / a_pair=addr, strand in seq2 / b_pair=i", so we never
-            // swap here.
-            const size_t M_total = 2 * primer_pool.size();
-            auto resolve = [&pairings_in](size_t pair_idx, int k, int *pi_out, int *kind_out) {
-                const auto &pp = pairings_in[pair_idx];
-                bool is_r = (k & 2) != 0;
-                *pi_out   = is_r ? pp.r_idx : pp.f_idx;
-                *kind_out = (k & 1) ^ (int)(is_r ? pp.r_rc : pp.f_rc);
-            };
-            auto cached = [this, &resolve, M_total](size_t a_pair, int ka, size_t b_pair, int kb) -> const dh_ds_cache_entry& {
-                int pi_a, pi_b, ka_kind, kb_kind;
-                resolve(a_pair, ka, &pi_a, &ka_kind);
-                resolve(b_pair, kb, &pi_b, &kb_kind);
-                size_t a = (size_t)pi_a * 2 + ka_kind;
-                size_t b = (size_t)pi_b * 2 + kb_kind;
-                if (a > b) std::swap(a, b);
-                return this->dimer_cache[a * (2*M_total - a - 1) / 2 + b];
-            };
-            auto cached_3p = [this, &resolve, M_total](size_t a_pair, int ka, size_t b_pair, int kb) -> const dh_ds_cache_entry& {
-                int pi_a, pi_b, ka_kind, kb_kind;
-                resolve(a_pair, ka, &pi_a, &ka_kind);
-                resolve(b_pair, kb, &pi_b, &kb_kind);
-                size_t a = (size_t)pi_a * 2 + ka_kind;
-                size_t b = (size_t)pi_b * 2 + kb_kind;
-                return this->dimer_3p_cache[a * M_total + b];
-            };
-            auto resolved_seq = [this, &resolve](size_t pair_idx, int k) -> const char* {
-                int primer_idx, kind;
-                resolve(pair_idx, k, &primer_idx, &kind);
-                return kind == 0
-                    ? this->primer_pool[primer_idx].seq
-                    : this->primer_pool[primer_idx].rc;
-            };
-
-            // Populate both total (any) and 3'-end-anchored (end1)
-            // dh/ds values for every (primer_kind, addr_region) pair
-            // touched by this address.
-            for (int ii = 0; ii < 2; ii++){
-                for (int jj = 0; jj < 4; jj++){
-                    const auto &p   = cached   (addr, ii, i, jj);
-                    const auto &p3p = cached_3p(addr, ii, i, jj);
-                    eq.address_k_conc_vec[i].tmp_dhds   [ii][jj][dh] = p.dh;
-                    eq.address_k_conc_vec[i].tmp_dhds   [ii][jj][ds] = p.ds;
-                    eq.address_k_conc_vec[i].tmp_dhds_3p[ii][jj][dh] = p3p.dh;
-                    eq.address_k_conc_vec[i].tmp_dhds_3p[ii][jj][ds] = p3p.ds;
-                }
-            }
-
-            // Map: addresses[].get_seq() returns f at 0, f_rc at 1, r at 2, r_rc at 3.
-            { const auto &p = cached(addr, 0, i, 0); eq.address_k_conc_vec[i].dhds_primer_f_addr_f[dh]   = p.dh; eq.address_k_conc_vec[i].dhds_primer_f_addr_f[ds]   = p.ds; }
-            { const auto &p = cached(addr, 0, i, 1); eq.address_k_conc_vec[i].dhds_primer_f_addr_frc[dh] = p.dh; eq.address_k_conc_vec[i].dhds_primer_f_addr_frc[ds] = p.ds; }
-            { const auto &p = cached(addr, 0, i, 2); eq.address_k_conc_vec[i].dhds_primer_f_addr_r[dh]   = p.dh; eq.address_k_conc_vec[i].dhds_primer_f_addr_r[ds]   = p.ds; }
-            { const auto &p = cached(addr, 0, i, 3); eq.address_k_conc_vec[i].dhds_primer_f_addr_rrc[dh] = p.dh; eq.address_k_conc_vec[i].dhds_primer_f_addr_rrc[ds] = p.ds; }
-            { const auto &p = cached(addr, 2, i, 0); eq.address_k_conc_vec[i].dhds_primer_r_addr_f[dh]   = p.dh; eq.address_k_conc_vec[i].dhds_primer_r_addr_f[ds]   = p.ds; }
-            { const auto &p = cached(addr, 2, i, 1); eq.address_k_conc_vec[i].dhds_primer_r_addr_frc[dh] = p.dh; eq.address_k_conc_vec[i].dhds_primer_r_addr_frc[ds] = p.ds; }
-            { const auto &p = cached(addr, 2, i, 2); eq.address_k_conc_vec[i].dhds_primer_r_addr_r[dh]   = p.dh; eq.address_k_conc_vec[i].dhds_primer_r_addr_r[ds]   = p.ds; }
-            { const auto &p = cached(addr, 2, i, 3); eq.address_k_conc_vec[i].dhds_primer_r_addr_rrc[dh] = p.dh; eq.address_k_conc_vec[i].dhds_primer_r_addr_rrc[ds] = p.ds; }
-
-            // 3p variants of the four productive (frc, rrc) specific
-            // bindings — only the 3'-end-anchored portion drives
-            // extension in update_strand_concs.
-            { const auto &p = cached_3p(addr, 0, i, 1); eq.address_k_conc_vec[i].dhds_primer_f_addr_frc_3p[dh] = p.dh; eq.address_k_conc_vec[i].dhds_primer_f_addr_frc_3p[ds] = p.ds; }
-            { const auto &p = cached_3p(addr, 0, i, 3); eq.address_k_conc_vec[i].dhds_primer_f_addr_rrc_3p[dh] = p.dh; eq.address_k_conc_vec[i].dhds_primer_f_addr_rrc_3p[ds] = p.ds; }
-            { const auto &p = cached_3p(addr, 2, i, 1); eq.address_k_conc_vec[i].dhds_primer_r_addr_frc_3p[dh] = p.dh; eq.address_k_conc_vec[i].dhds_primer_r_addr_frc_3p[ds] = p.ds; }
-            { const auto &p = cached_3p(addr, 2, i, 3); eq.address_k_conc_vec[i].dhds_primer_r_addr_rrc_3p[dh] = p.dh; eq.address_k_conc_vec[i].dhds_primer_r_addr_rrc_3p[ds] = p.ds; }
-
-            // Address sequences are primer identities. Comparing them in the
-            // same orientation gives the terminal mismatch run that the
-            // complementary template presents to each active primer.
-            const char *active_f = resolved_seq(addr, 0);
-            const char *active_r = resolved_seq(addr, 2);
-            const char *target_f = resolved_seq(i, 0);
-            const char *target_r = resolved_seq(i, 2);
-            eq.address_k_conc_vec[i].p_extend_primer_f_addr_frc =
-                (Real)configured_extension_probability(active_f, target_f);
-            eq.address_k_conc_vec[i].p_extend_primer_r_addr_frc =
-                (Real)configured_extension_probability(active_r, target_f);
-            eq.address_k_conc_vec[i].p_extend_primer_f_addr_rrc =
-                (Real)configured_extension_probability(active_f, target_r);
-            eq.address_k_conc_vec[i].p_extend_primer_r_addr_rrc =
-                (Real)configured_extension_probability(active_r, target_r);
-
-            // A direct address-level calibration override takes precedence
-            // over the sequence-derived Rejali values. All four productive
-            // primer/end combinations receive the same conditional
-            // probability for this target address.
-            if (!address_p_extend_override.empty()) {
-                const Real probability =
-                    (Real)address_p_extend_override.at(i);
-                eq.address_k_conc_vec[i].p_extend_primer_f_addr_frc =
-                    probability;
-                eq.address_k_conc_vec[i].p_extend_primer_r_addr_frc =
-                    probability;
-                eq.address_k_conc_vec[i].p_extend_primer_f_addr_rrc =
-                    probability;
-                eq.address_k_conc_vec[i].p_extend_primer_r_addr_rrc =
-                    probability;
-            }
+            fill_address_k(eq.address_k_conc_vec[i], pairings_in, addr, i, ovr);
         }
 
         // Hairpin energy is intramolecular and depends on the actual
@@ -729,53 +809,9 @@ namespace primersim{
             // finite (thal can return ±∞ or NaN as sentinels for "no
             // alignment found", and inf-inf = NaN in the subtraction
             // below would otherwise poison every downstream formula).
-            auto safe_K = [this](ThalReal v[2], double tc_) -> Real {
-                if (!std::isfinite((double)v[0]) || !std::isfinite((double)v[1])) return 0.0;
-                return (Real)this->dhds_to_eq_const(v, tc_);
-            };
-            // 3'-binding K with the constant enthalpy offset that models the
-            // extra stability the polymerase provides at the primer-template
-            // 3' junction. Added to dH only (entropy unchanged). The
-            // non-amplifying remainder (tmp_dhds_K_nonamp) below is formed
-            // from the RAW 3' dh/ds, so this offset stabilizes ONLY the
-            // productive/extending complex, not the non-amp portion.
-            auto safe_K_3p = [this](ThalReal v[2], double tc_) -> Real {
-                if (!std::isfinite((double)v[0]) || !std::isfinite((double)v[1])) return 0.0;
-                ThalReal vv[2] = { (ThalReal)(v[0] + this->dh_3p_offset), v[1] };
-                return (Real)this->dhds_to_eq_const(vv, tc_);
-            };
             const double tc = temp_c_profile[cycle-1];
-            for(unsigned int i = 0; i < N; i++){
-                auto &kc = eq.address_k_conc_vec[i];
-                for (int p = 0; p < 2; p++) {
-                    for (int e = 0; e < 4; e++) {
-                        kc.tmp_dhds_K   [p][e] = safe_K(kc.tmp_dhds   [p][e], tc);
-                        kc.tmp_dhds_K_3p[p][e] = safe_K_3p(kc.tmp_dhds_3p[p][e], tc);
-                        bool finite_total = std::isfinite((double)kc.tmp_dhds[p][e][dh])
-                                         && std::isfinite((double)kc.tmp_dhds[p][e][ds]);
-                        bool finite_3p    = std::isfinite((double)kc.tmp_dhds_3p[p][e][dh])
-                                         && std::isfinite((double)kc.tmp_dhds_3p[p][e][ds]);
-                        if (!finite_total) {
-                            kc.tmp_dhds_K_nonamp[p][e] = 0.0;       // no binding at all
-                        } else if (!finite_3p) {
-                            kc.tmp_dhds_K_nonamp[p][e] = kc.tmp_dhds_K[p][e];  // total binding all non-amp
-                        } else if (kc.tmp_dhds[p][e][dh] == kc.tmp_dhds_3p[p][e][dh] &&
-                                   kc.tmp_dhds[p][e][ds] == kc.tmp_dhds_3p[p][e][ds]) {
-                            kc.tmp_dhds_K_nonamp[p][e] = 0.0;       // total IS the 3p alignment
-                        } else {
-                            ThalReal nonamp[2] = {
-                                (ThalReal)(kc.tmp_dhds[p][e][dh] - kc.tmp_dhds_3p[p][e][dh]),
-                                (ThalReal)(kc.tmp_dhds[p][e][ds] - kc.tmp_dhds_3p[p][e][ds]),
-                            };
-                            kc.tmp_dhds_K_nonamp[p][e] = dhds_to_eq_const(nonamp, tc);
-                        }
-                    }
-                }
-                kc.dhds_K_primer_f_addr_frc_3p = safe_K_3p(kc.dhds_primer_f_addr_frc_3p, tc);
-                kc.dhds_K_primer_r_addr_frc_3p = safe_K_3p(kc.dhds_primer_r_addr_frc_3p, tc);
-                kc.dhds_K_primer_f_addr_rrc_3p = safe_K_3p(kc.dhds_primer_f_addr_rrc_3p, tc);
-                kc.dhds_K_primer_r_addr_rrc_3p = safe_K_3p(kc.dhds_primer_r_addr_rrc_3p, tc);
-            }
+            for(unsigned int i = 0; i < N; i++)
+                compute_cycle_K(eq.address_k_conc_vec[i], tc);
 
             // Per-cycle accumulators populated by calc_strand_bindings:
             //   nonspec_total   — total nonspecific strand concentration
@@ -801,6 +837,10 @@ namespace primersim{
             eq.c0[X] = nonspec_total;
 
             eq.solve_eq();
+            if (free_primer_trace) {
+                free_primer_trace->push_back((double)eq.c[F]);
+                free_primer_trace->push_back((double)eq.c[R]);
+            }
 
             //Solve individual nonspecific concentrations and update c0 for next cycle
             for(unsigned int i = 0; i < N; i++){
@@ -929,6 +969,172 @@ namespace primersim{
                     double ratio = sim_pcr(pairings_in, NULL, (unsigned int)a, pcr_cycles, temp_c_profile, address_conc, primer_f_conc, primer_r_conc, mv_conc, dv_conc, dntp_conc, /*log_cycles=*/false, &row);
                     (*ratios_out)[a] = ratio;
                     (*conc_matrix_out)[a] = std::move(row);
+                }
+            });
+        }
+        for (auto &th : pool) th.join();
+    }
+
+    // 3'-anchored (productive) K with the dh_3p_offset applied; 0 for
+    // non-finite thal sentinels. Same formula as compute_cycle_K's safe_K_3p.
+    Real Primeanneal::productive_K(const ThalReal v[2], double tc){
+        if (!std::isfinite((double)v[0]) || !std::isfinite((double)v[1])) return 0.0;
+        ThalReal vv[2] = { (ThalReal)(v[0] + dh_3p_offset), v[1] };
+        return (Real)dhds_to_eq_const(vv, tc);
+    }
+
+    // Closed-form replacement for sim_all's off-target bookkeeping.
+    //
+    // While off-target strands are a negligible share of the primer budget,
+    // sim_pcr is linear in them: every strand is extended each cycle with a
+    // probability fixed by its 3' site, the anneal temperature and the free
+    // primer concentrations c_F(k), c_R(k) — and those are set by the target
+    // alone. So for run `a`:
+    //
+    //   1. Simulate the target by itself (sim_pcr on a one-address set).
+    //      This yields T_final and the per-cycle free-primer trace, so primer
+    //      depletion / plateau, touchdown profiles, p_extend models and
+    //      unequal primer concentrations are all inherited exactly.
+    //   2. For each other address i, propagate its strands through the same
+    //      update_strand_concs rules, collapsed to the 10 states that matter:
+    //        O        2 original strands (never consumed; constant)
+    //        H[P][s]  5' end = active primer P, 3' end = i's native site s
+    //                 (s = F_i^rc or R_i^rc) — one mispriming event deep
+    //        C[Q][P]  5' end = primer Q, 3' end = P^rc — fully converted;
+    //                 bound with the TARGET's site constants, i.e. it copies
+    //                 exactly like target DNA (label-aware 3' site).
+    //
+    // weights[a][i] = final F+R total of address i / T_final, so the
+    // predicted ratio of address a is 1 / sum_{i != a} weights[a][i]. Each
+    // weight depends only on the pair (a, i), so the ratio of a within ANY
+    // subset of the configured addresses is the row sum over that subset.
+    //
+    // rows selects which run addresses to compute (empty = all); the output
+    // is rows.size() x N, row-major.
+    void Primeanneal::predict_all(const std::vector<pairing> &pairings_in, unsigned int pcr_cycles, const std::vector<double> &temp_c_profile, const std::vector<double> &address_conc, double primer_f_conc, double primer_r_conc, double mv_conc, double dv_conc, double dntp_conc, unsigned int threads, const std::vector<size_t> &rows_in, std::vector<double> *ratios_out, std::vector<double> *weights_out){
+        const size_t N = pairings_in.size();
+        const std::vector<double> &ovr = address_p_extend_override;
+        if (!ovr.empty() && ovr.size() != N)
+            throw std::invalid_argument(
+                "address extension probability count must equal number of addresses");
+        if (temp_c_profile.size() != pcr_cycles)
+            throw std::invalid_argument("temperature profile length must equal pcr_cycles");
+        std::vector<size_t> rows = rows_in;
+        if (rows.empty()) {
+            rows.resize(N);
+            for (size_t k = 0; k < N; k++) rows[k] = k;
+        }
+        for (size_t a : rows)
+            if (a >= N) throw std::out_of_range("predict row index out of range");
+        const size_t NR = rows.size();
+        ratios_out->assign(NR, 0.0);
+        weights_out->assign(NR * N, 0.0);
+        const unsigned int C = pcr_cycles;
+
+        auto worker_row = [&](size_t r) {
+            const size_t a = rows[r];
+
+            // (1) Target-only simulation: T_final and free primer per cycle.
+            std::vector<pairing> single{pairings_in[a]};
+            std::vector<double> conc1{address_conc[a]};
+            std::vector<double> ovr1;
+            if (!ovr.empty()) ovr1.push_back(ovr[a]);
+            std::vector<double> finals, trace;
+            sim_pcr(single, NULL, 0, C, temp_c_profile, conc1,
+                    primer_f_conc, primer_r_conc, mv_conc, dv_conc, dntp_conc,
+                    /*log_cycles=*/false, &finals, &ovr1, &trace);
+            const double T_final = finals[0];
+
+            // Per-cycle extension efficiency at the target's own sites,
+            // g[k][X][P]: primer X extending a strand whose 3' end is P^rc.
+            address_k_conc kca;
+            fill_address_k(kca, pairings_in, a, a, ovr);
+            std::vector<double> g(4 * (size_t)C);
+            for (unsigned int k = 0; k < C; k++) {
+                const double tc = temp_c_profile[k];
+                const double cF = trace[2*k], cR = trace[2*k+1];
+                const double KFf = productive_K(kca.dhds_primer_f_addr_frc_3p, tc);
+                const double KRf = productive_K(kca.dhds_primer_r_addr_frc_3p, tc);
+                const double KFr = productive_K(kca.dhds_primer_f_addr_rrc_3p, tc);
+                const double KRr = productive_K(kca.dhds_primer_r_addr_rrc_3p, tc);
+                const double df = 1.0 + KFf*cF + KRf*cR;
+                const double dr = 1.0 + KFr*cF + KRr*cR;
+                g[4*k + 0] = KFf*cF/df * kca.p_extend_primer_f_addr_frc;  // F on F^rc
+                g[4*k + 1] = KFr*cF/dr * kca.p_extend_primer_f_addr_rrc;  // F on R^rc
+                g[4*k + 2] = KRf*cR/df * kca.p_extend_primer_r_addr_frc;  // R on F^rc
+                g[4*k + 3] = KRr*cR/dr * kca.p_extend_primer_r_addr_rrc;  // R on R^rc
+            }
+
+            // (2) Off-target recursion for every other address.
+            double wsum = 0.0;
+            address_k_conc kci;
+            for (size_t i = 0; i < N; i++) {
+                if (i == a) continue;
+                fill_address_k(kci, pairings_in, a, i, ovr);
+                const double O = address_conc[i];
+                double H[2][2] = {{0,0},{0,0}};   // [P][s], s: 0 = F_i^rc site, 1 = R_i^rc site
+                double Cv[2][2] = {{0,0},{0,0}};  // [Q][P]: 5' Q, 3' P^rc
+                double KFf=0, KRf=0, KFr=0, KRr=0, prev_tc = NAN;
+                for (unsigned int k = 0; k < C; k++) {
+                    const double tc = temp_c_profile[k];
+                    if (tc != prev_tc) {
+                        KFf = productive_K(kci.dhds_primer_f_addr_frc_3p, tc);
+                        KRf = productive_K(kci.dhds_primer_r_addr_frc_3p, tc);
+                        KFr = productive_K(kci.dhds_primer_f_addr_rrc_3p, tc);
+                        KRr = productive_K(kci.dhds_primer_r_addr_rrc_3p, tc);
+                        prev_tc = tc;
+                    }
+                    const double cF = trace[2*k], cR = trace[2*k+1];
+                    const double df = 1.0 + KFf*cF + KRf*cR;
+                    const double dr = 1.0 + KFr*cF + KRr*cR;
+                    // a[X][s]: primer X extending i's native site s
+                    const double av[2][2] = {
+                        { KFf*cF/df * kci.p_extend_primer_f_addr_frc,
+                          KFr*cF/dr * kci.p_extend_primer_f_addr_rrc },
+                        { KRf*cR/df * kci.p_extend_primer_r_addr_frc,
+                          KRr*cR/dr * kci.p_extend_primer_r_addr_rrc } };
+                    const double *gk = &g[4*k];   // gk[2*X + P]
+                    double dH[2][2], dC[2][2] = {{0,0},{0,0}};
+                    for (int P = 0; P < 2; P++) {
+                        // Original R-strand (3' F_i^rc) -> product ends in R_i^rc;
+                        // original F-strand (3' R_i^rc) -> product ends in F_i^rc.
+                        dH[P][1] = av[P][0] * O;
+                        dH[P][0] = av[P][1] * O;
+                    }
+                    for (int Q = 0; Q < 2; Q++)
+                        for (int P = 0; P < 2; P++) {
+                            // H (5' P) copied by Q at its native site -> C[Q][P]
+                            dC[Q][P] += av[Q][0]*H[P][0] + av[Q][1]*H[P][1];
+                            // C[Q][P] (3' P^rc) copied by X -> C[X][Q]
+                            for (int X = 0; X < 2; X++)
+                                dC[X][Q] += gk[2*X + P] * Cv[Q][P];
+                        }
+                    for (int u = 0; u < 2; u++)
+                        for (int v = 0; v < 2; v++) {
+                            H[u][v] += dH[u][v];
+                            Cv[u][v] += dC[u][v];
+                        }
+                }
+                const double total = 2.0*O + H[0][0] + H[0][1] + H[1][0] + H[1][1]
+                                   + Cv[0][0] + Cv[0][1] + Cv[1][0] + Cv[1][1];
+                const double w = total / T_final;
+                (*weights_out)[r * N + i] = w;
+                wsum += w;
+            }
+            (*ratios_out)[r] = wsum > 0.0 ? 1.0 / wsum
+                                          : std::numeric_limits<double>::infinity();
+        };
+
+        unsigned int nthreads = threads > 0 ? threads : 1;
+        std::atomic<size_t> next(0);
+        std::vector<std::thread> pool;
+        pool.reserve(nthreads);
+        for (unsigned int t = 0; t < nthreads; t++) {
+            pool.emplace_back([&]() {
+                while (true) {
+                    size_t r = next.fetch_add(1);
+                    if (r >= NR) break;
+                    worker_row(r);
                 }
             });
         }

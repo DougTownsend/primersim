@@ -33,6 +33,7 @@ __all__ = [
     "Simulator",
     "AddressResult",
     "BatchResult",
+    "PredictResult",
     "parse_token",
 ]
 
@@ -107,6 +108,54 @@ class BatchResult:
     def __repr__(self) -> str:
         n = len(self.ratios)
         return f"BatchResult(ratios=[{n} values], concentrations={n}x{n})"
+
+
+class PredictResult:
+    """Result of :meth:`Simulator.predict_ratio`.
+
+    Attributes
+    ----------
+    rows : list[int]
+        Address indices whose runs were predicted (row ``r`` of ``ratios`` /
+        ``weights`` belongs to address ``rows[r]``).
+    ratios : list[float]
+        Predicted amplification ratio for each row's address, i.e. what
+        ``simulate_all(...).ratios`` would return for it.
+    weights : numpy.ndarray
+        ``len(rows) x N`` array. ``weights[r, i]`` is the final F+R total of
+        address ``i`` divided by the final target total in the run of address
+        ``rows[r]`` (0 on the diagonal). ``ratios[r] == 1 / weights[r].sum()``.
+
+    Each weight depends only on the two addresses involved, so the ratio an
+    address would have within any subset of the configured addresses is
+    ``1 / weights[r, subset].sum()`` — see :meth:`subset_ratios`. This makes
+    the matrix a precomputed, additive "distance" for set optimization.
+    """
+
+    __slots__ = ("rows", "ratios", "weights")
+
+    def __init__(self, rows: List[int], ratios: List[float], weights):
+        self.rows = rows
+        self.ratios = ratios
+        self.weights = weights
+
+    def subset_ratios(self, members: Sequence[int]) -> List[float]:
+        """Predicted ratio of each address in ``members`` if only the
+        addresses in ``members`` were in the reaction. Every member must be
+        one of :attr:`rows`."""
+        members = list(dict.fromkeys(int(m) for m in members))
+        pos = {a: r for r, a in enumerate(self.rows)}
+        out = []
+        for a in members:
+            if a not in pos:
+                raise ValueError(f"address {a} was not among the predicted rows")
+            s = float(self.weights[pos[a], members].sum())
+            out.append(1.0 / s if s > 0.0 else math.inf)
+        return out
+
+    def __repr__(self) -> str:
+        n = self.weights.shape[1] if self.weights.ndim == 2 else 0
+        return f"PredictResult(ratios=[{len(self.ratios)} values], weights={len(self.rows)}x{n})"
 
 
 class Simulator:
@@ -512,6 +561,48 @@ class Simulator:
             self._addresses, profile, conc,
             self._primer_f, self._primer_r, nthreads)
         return BatchResult(list(ratios), [list(row) for row in mat])
+
+    def predict_ratio(self, cycles: int, threads: Optional[int] = None,
+                      rows: Optional[Sequence[int]] = None) -> PredictResult:
+        """Predict :meth:`simulate_all` ratios without simulating off-targets.
+
+        For each address ``a`` the target is simulated alone (giving its
+        final concentration and the per-cycle free-primer trace, so plateau,
+        touchdown profiles, P_extend models and unequal primers carry over).
+        Every other address is then propagated through the simulator's own
+        strand-update rules collapsed to a 10-state linear recursion: two
+        original strands, four strands with one primer-derived end, and four
+        fully converted strands that copy exactly like the target.
+
+        The only approximation is that off-target DNA does not perturb the
+        free primer pool, which holds while off-target product is a tiny
+        fraction of the target. Cost is O(N * cycles) per address instead of
+        a full N-address simulation, and ``rows`` restricts which addresses'
+        runs are computed (default: all).
+
+        Returns a :class:`PredictResult`; its ``weights`` matrix lets you
+        score any subset of the configured addresses without recomputing.
+        """
+        self._require_ready()
+        profile = self._build_profile(cycles)
+        conc = self._build_address_conc()
+        nthreads = self._num_cpu if threads is None else int(threads)
+        if nthreads < 1:
+            raise ValueError("threads must be >= 1")
+        n = len(self._addresses)
+        if rows is None:
+            row_list = list(range(n))
+        else:
+            row_list = [int(r) for r in rows]
+            for r in row_list:
+                if not (0 <= r < n):
+                    raise IndexError(f"address index {r} out of range [0, {n})")
+        if not row_list:
+            raise ValueError("rows must not be empty")
+        ratios, weights = self._engine.predict(
+            self._addresses, profile, conc,
+            self._primer_f, self._primer_r, nthreads, row_list)
+        return PredictResult(row_list, list(ratios), weights)
 
     # ---- helpers -------------------------------------------------------
 

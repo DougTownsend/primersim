@@ -11,6 +11,7 @@
 
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
+#include <pybind11/numpy.h>
 #include <tuple>
 #include <vector>
 #include <string>
@@ -212,6 +213,33 @@ public:
         return std::make_tuple(std::move(ratios), std::move(mat));
     }
 
+    // Closed-form prediction (Primeanneal::predict_all). Returns
+    // (ratios, weights) with weights a len(rows) x N float64 array;
+    // rows empty = every address.
+    std::tuple<std::vector<double>, py::array_t<double>>
+    predict(const std::vector<AddrTuple> &addrs,
+            const std::vector<double> &temp_profile,
+            const std::vector<double> &address_conc,
+            double primer_f, double primer_r, unsigned int threads,
+            const std::vector<size_t> &rows) {
+        std::vector<pairing> pairings = to_pairings(addrs);
+        if (address_conc.size() != pairings.size())
+            throw std::invalid_argument("address_conc length must equal number of addresses");
+        std::vector<double> ratios, weights;
+        {
+            py::gil_scoped_release nogil;
+            pa_.predict_all(pairings, (unsigned int)temp_profile.size(), temp_profile,
+                            address_conc, primer_f, primer_r, mv_, dv_, dntp_,
+                            threads, rows, &ratios, &weights);
+        }
+        const size_t N = pairings.size();
+        const size_t NR = ratios.size();
+        py::array_t<double> w({NR, N});
+        if (NR * N)
+            std::copy(weights.begin(), weights.end(), w.mutable_data());
+        return std::make_tuple(std::move(ratios), std::move(w));
+    }
+
 private:
     void rebuild_cache() {
         pa_.populate_dimer_cache(mv_, dv_, dntp_, /*temp_c=*/55.0);
@@ -285,5 +313,9 @@ PYBIND11_MODULE(_core, m) {
         .def("simulate_all", &Engine::simulate_all,
              py::arg("addresses"), py::arg("temp_profile"),
              py::arg("address_conc"), py::arg("primer_f"),
-             py::arg("primer_r"), py::arg("threads"));
+             py::arg("primer_r"), py::arg("threads"))
+        .def("predict", &Engine::predict,
+             py::arg("addresses"), py::arg("temp_profile"),
+             py::arg("address_conc"), py::arg("primer_f"),
+             py::arg("primer_r"), py::arg("threads"), py::arg("rows"));
 }

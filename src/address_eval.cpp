@@ -7,6 +7,7 @@
 #include <cmath>
 #include <algorithm>
 #include <thread>
+#include <functional>
 
 #include "thal.h"
 #include "eq.hpp"

@@ -174,6 +174,55 @@ Before simulating you must have set: at least one address, the address
 concentration, the primer concentration, and the temperature — otherwise a
 `RuntimeError` explains what's missing.
 
+### Fast prediction (no off-target simulation)
+
+```python
+pred = sim.predict_ratio(cycles=30)       # threads=None, rows=None (all)
+pred.ratios        # ≈ simulate_all(...).ratios (same model, same settings)
+pred.weights       # numpy (len(rows) x N): weights[a, i] = final conc of
+                   # address i / final target conc in address a's run
+pred.subset_ratios([0, 4, 9])   # ratios if ONLY these addresses were present
+```
+
+`predict_ratio` simulates each target **alone** (which yields its final
+concentration and the per-cycle free-primer trace, so plateau, touchdown,
+P_extend models, `dh_3p_offset`, and unequal primers carry over) and then
+propagates every other address through the simulator's own strand-update rules
+collapsed to a 10-state linear recursion:
+
+| state | strands | per-cycle behaviour |
+|---|---|---|
+| original (2) | both ends off-target | constant (templates are never consumed) |
+| half-converted (4) | 5' end = an active primer, 3' end native | grows linearly, by one mispriming event |
+| converted (4) | both ends primer-derived | copies exactly like the target |
+
+Because a converted off-target copies like the target, the ratio freezes after
+a few cycles. In the exponential phase each off-target behaves like target DNA
+seeded at `a_f · a_r` times its concentration, where `a_s ≈ c·exp(−ΔG_3p/RT)` is
+the per-cycle mispriming probability at each of its two primer sites. So
+`ratio ∝ 1 / Σ_i exp(−(ΔG_f,i + ΔG_r,i)/RT)`. A ceiling of
+`T_final / (2·Σ O_i)` comes from the never-amplified original templates.
+
+The only approximation is that off-target DNA does not perturb the free primer
+pool. Against `simulate_all` the agreement is ~1e-7 relative with constant
+or touchdown temperatures, unequal primers, P_extend models, and for most
+addresses at plateau. The test suite checks all of these. At plateau, a few
+addresses can differ by up to ~1%. That comes from `solve_eq` occasionally
+converging poorly in the full simulation, not from the prediction: the
+full simulator's target yield jumps erratically by several percent as other
+addresses' template concentrations change smoothly.
+
+For the derivation, exact recursion and limits, see
+[the predict_ratio documentation](docs/predict_ratio.md).
+
+**For set optimization** (e.g. simulated annealing over primer pairs), each
+weight depends only on the two addresses involved. Configure the full
+candidate pool once, call `predict_ratio`, and score any candidate set `S`
+as `1 / weights[a, S].sum()` per member `a` without recomputing.
+Per-address concentrations are part of the weights, so keep them the same
+between the pool and the sets you score. For a very large pool, pass `rows=`
+to compute only the runs you need: the matrix is `len(rows) x N` float64.
+
 ---
 
 ## Introspection
@@ -218,7 +267,9 @@ for a, ratio in enumerate(res.ratios):
 
 Acceptance tests live in `tests/test_primersim.py`. They check parity against
 the standalone C++ regression, thread determinism, concentration/ratio
-consistency, and token parsing.
+consistency, token parsing, `predict_ratio` agreement with `simulate_all`
+(including subset scoring), and that a strand's 3' end is bound with the
+constants of the site actually there (F^rc or R^rc, not orientation-implied).
 
 ```bash
 make && ./test_eq 24        # generate regression_new.csv (the parity baseline)
