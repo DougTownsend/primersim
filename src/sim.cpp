@@ -309,6 +309,14 @@ namespace primersim{
         const size_t M = 2 * P;
         dimer_cache.assign(M * (M + 1) / 2, {0, 0});
         dimer_3p_cache.assign(M * M, {0, 0});
+        cache_mv = mv_conc; cache_dv = dv_conc; cache_dntp = dntp_conc; cache_temp_c = temp_c;
+        hairpin_cache.assign(M, {0, 0});
+        for (size_t a = 0; a < M; a++) {
+            char *sq = (a % 2 == 0) ? primer_pool[a/2].seq : primer_pool[a/2].rc;
+            thal_results oh = calc_hairpin(sq, ta);
+            hairpin_cache[a].dh = (ThalReal)oh.dh;
+            hairpin_cache[a].ds = (ThalReal)oh.ds;
+        }
 
         // Cyclic distribution by `a` for load balance — the triangular
         // half (any) has decreasing per-row work as a grows; the square
@@ -353,6 +361,107 @@ namespace primersim{
             });
         }
         for (auto &th : threads) th.join();
+    }
+
+    void Primeanneal::set_primer_pool(const std::vector<std::string> &seqs){
+        for (auto &p : primer_pool) {
+            delete[] p.seq;
+            delete[] p.rc;
+        }
+        primer_pool.clear();
+        for (const auto &s : seqs) {
+            primer_seq p;
+            p.seq = new char[s.size() + 1];
+            p.rc  = new char[s.size() + 1];
+            strcpy(p.seq, s.c_str());
+            reverse_comp(p.seq, p.rc);
+            primer_pool.push_back(p);
+        }
+        dimer_cache.clear();
+        dimer_3p_cache.clear();
+        hairpin_cache.clear();
+    }
+
+    void Primeanneal::primer_cache_indices(size_t p, std::vector<size_t> *total_idx, std::vector<size_t> *p3_idx) const {
+        const size_t M = 2 * primer_pool.size();
+        const size_t s0 = 2 * p, s1 = 2 * p + 1;
+        total_idx->clear();
+        p3_idx->clear();
+        for (size_t s : {s0, s1}) {
+            for (size_t b = 0; b < M; b++) {
+                if (!(s == s1 && b == s0)) {                // total: (s0, s1) once
+                    size_t lo = std::min(s, b), hi = std::max(s, b);
+                    total_idx->push_back(lo * (2*M - lo - 1) / 2 + hi);
+                }
+                p3_idx->push_back(s * M + b);               // row s
+                if (b != s0 && b != s1) p3_idx->push_back(b * M + s);  // column s
+            }
+        }
+    }
+
+    void Primeanneal::update_primer(size_t p, const std::string &seq, unsigned int threads, bool full){
+        if (p >= primer_pool.size()) throw std::out_of_range("primer index out of range");
+        if (cache_mv < 0) throw std::runtime_error("cache not built");
+        delete[] primer_pool[p].seq;
+        delete[] primer_pool[p].rc;
+        primer_pool[p].seq = new char[seq.size() + 1];
+        primer_pool[p].rc  = new char[seq.size() + 1];
+        strcpy(primer_pool[p].seq, seq.c_str());
+        reverse_comp(primer_pool[p].seq, primer_pool[p].rc);
+
+        thal_args ta;
+        set_thal_default_args(&ta);
+        ta.mv = cache_mv; ta.dv = cache_dv; ta.dntp = cache_dntp;
+        ta.temp = 273.15 + cache_temp_c;
+        const size_t M = 2 * primer_pool.size();
+        auto slot_seq = [this](size_t s) -> char* {
+            return (s % 2 == 0) ? primer_pool[s/2].seq : primer_pool[s/2].rc;
+        };
+        // Work list: (kind, a, b, cache index). kind 0 = total, 1 = 3'.
+        struct Task { int kind; size_t a, b, idx; };
+        std::vector<Task> tasks;
+        tasks.reserve(6 * M);
+        const size_t s0 = 2 * p, s1 = 2 * p + 1;
+        for (size_t s : {s0, s1}) {
+            for (size_t b = 0; b < M; b++) {
+                if (!(s == s1 && b == s0)) {
+                    size_t lo = std::min(s, b), hi = std::max(s, b);
+                    tasks.push_back({0, lo, hi, lo * (2*M - lo - 1) / 2 + hi});
+                }
+                if (!full) continue;
+                tasks.push_back({1, s, b, s * M + b});
+                if (b != s0 && b != s1) tasks.push_back({1, b, s, b * M + s});
+            }
+        }
+
+        const unsigned int nthreads = threads > 0 ? threads : 1;
+        auto work = [&](unsigned int t) {
+            thal_args ta_any = ta; ta_any.type = thal_any;
+            thal_args ta_3p  = ta; ta_3p.type  = thal_end1;
+            for (size_t k = t; k < tasks.size(); k += nthreads) {
+                const Task &tk = tasks[k];
+                thal_results o;
+                thal((unsigned char*)slot_seq(tk.a), (unsigned char*)slot_seq(tk.b),
+                     tk.kind == 0 ? &ta_any : &ta_3p, THL_FAST, &o);
+                auto &e = (tk.kind == 0) ? dimer_cache[tk.idx] : dimer_3p_cache[tk.idx];
+                e.dh = (ThalReal)o.dh;
+                e.ds = (ThalReal)o.ds;
+            }
+        };
+        if (nthreads == 1) {
+            work(0);
+        } else {
+            std::vector<std::thread> pool;
+            for (unsigned int t = 0; t < nthreads; t++) pool.emplace_back(work, t);
+            for (auto &th : pool) th.join();
+        }
+        if (full && hairpin_cache.size() == M) {
+            for (size_t s : {s0, s1}) {
+                thal_results oh = calc_hairpin(slot_seq(s), ta);
+                hairpin_cache[s].dh = (ThalReal)oh.dh;
+                hairpin_cache[s].ds = (ThalReal)oh.ds;
+            }
+        }
     }
 
     void Primeanneal::read_addresses(const char *filename, bool with_temp_c = false){
@@ -582,10 +691,13 @@ namespace primersim{
         // Populate both total (any) and 3'-end-anchored (end1)
         // dh/ds values for every (primer_kind, addr_region) pair
         // touched by this address.
+        // ii indexes the primer (0 = F, 1 = R); the address slot code
+        // for primer R is 2 (slot 1 is F^rc, not a primer).
         for (int ii = 0; ii < 2; ii++){
+            const int slot = (ii == 0) ? 0 : 2;
             for (int jj = 0; jj < 4; jj++){
-                const auto &p   = cached   (addr, ii, i, jj);
-                const auto &p3p = cached_3p(addr, ii, i, jj);
+                const auto &p   = cached   (addr, slot, i, jj);
+                const auto &p3p = cached_3p(addr, slot, i, jj);
                 kc.tmp_dhds   [ii][jj][dh] = p.dh;
                 kc.tmp_dhds   [ii][jj][ds] = p.ds;
                 kc.tmp_dhds_3p[ii][jj][dh] = p3p.dh;
@@ -733,21 +845,26 @@ namespace primersim{
         // Hairpin energy is intramolecular and depends on the actual
         // sequence used — seq vs rc fold differently. Pick the right
         // one based on the pair's *_rc flags.
+        // Reuse the hairpin cache when it was built under these cations
+        // (identical thal call); otherwise compute directly.
+        const bool hp_cached = hairpin_cache.size() == 2 * primer_pool.size()
+            && cache_mv == mv_conc && cache_dv == dv_conc && cache_dntp == dntp_conc
+            && cache_temp_c == 55.0;
+        auto hairpin = [&](size_t idx, bool rc, ThalReal out[2]) {
+            if (hp_cached) {
+                const auto &e = hairpin_cache[2 * idx + (rc ? 1 : 0)];
+                out[dh] = e.dh; out[ds] = e.ds;
+            } else {
+                char *sq = rc ? primer_pool[idx].rc : primer_pool[idx].seq;
+                thal_results oh = calc_hairpin(sq, ta);
+                out[dh] = oh.dh; out[ds] = oh.ds;
+            }
+        };
         ThalReal dhds_f_hairpin[2];
-        char *f_primer = pairings_in[addr].f_rc
-            ? primer_pool[pairings_in[addr].f_idx].rc
-            : primer_pool[pairings_in[addr].f_idx].seq;
-        o = calc_hairpin(f_primer, ta);
-        dhds_f_hairpin[dh] = o.dh;
-        dhds_f_hairpin[ds] = o.ds;
-
+        hairpin(pairings_in[addr].f_idx, pairings_in[addr].f_rc, dhds_f_hairpin);
         ThalReal dhds_r_hairpin[2];
-        char *r_primer = pairings_in[addr].r_rc
-            ? primer_pool[pairings_in[addr].r_idx].rc
-            : primer_pool[pairings_in[addr].r_idx].seq;
-        o = calc_hairpin(r_primer, ta);
-        dhds_r_hairpin[dh] = o.dh;
-        dhds_r_hairpin[ds] = o.ds;
+        hairpin(pairings_in[addr].r_idx, pairings_in[addr].r_rc, dhds_r_hairpin);
+        (void)o;
 
         eq.c0[F] = primer_f_conc;
         eq.c0[R] = primer_r_conc;
@@ -786,11 +903,18 @@ namespace primersim{
             fclose(outfile);
         }
         for(unsigned int cycle = 1; cycle <= pcr_cycles; cycle++){
-            eq.k[K_FF] = dhds_to_eq_const(eq.address_k_conc_vec[addr].dhds_primer_f_addr_f, temp_c_profile[cycle-1]);
-            eq.k[K_FR] = dhds_to_eq_const(eq.address_k_conc_vec[addr].dhds_primer_f_addr_r, temp_c_profile[cycle-1]);
-            eq.k[K_RR] = dhds_to_eq_const(eq.address_k_conc_vec[addr].dhds_primer_r_addr_r, temp_c_profile[cycle-1]);
-            eq.k[K_FH] = dhds_to_eq_const(dhds_f_hairpin, temp_c_profile[cycle-1]);
-            eq.k[K_RH] = dhds_to_eq_const(dhds_r_hairpin, temp_c_profile[cycle-1]);
+            // Primer dimer / hairpin constants. thal reports "no structure"
+            // as non-finite dH/dS; treat that as K = 0 (inf - inf would
+            // otherwise give NaN).
+            auto finite_K = [this](ThalReal v[2], double tc_) -> Real {
+                if (!std::isfinite((double)v[0]) || !std::isfinite((double)v[1])) return 0.0;
+                return (Real)this->dhds_to_eq_const(v, tc_);
+            };
+            eq.k[K_FF] = finite_K(eq.address_k_conc_vec[addr].dhds_primer_f_addr_f, temp_c_profile[cycle-1]);
+            eq.k[K_FR] = finite_K(eq.address_k_conc_vec[addr].dhds_primer_f_addr_r, temp_c_profile[cycle-1]);
+            eq.k[K_RR] = finite_K(eq.address_k_conc_vec[addr].dhds_primer_r_addr_r, temp_c_profile[cycle-1]);
+            eq.k[K_FH] = finite_K(dhds_f_hairpin, temp_c_profile[cycle-1]);
+            eq.k[K_RH] = finite_K(dhds_r_hairpin, temp_c_profile[cycle-1]);
 
             // Populate per-address K caches for this cycle. Each value
             // would otherwise be recomputed 25 times by calc_strand_bindings
@@ -1033,91 +1157,14 @@ namespace primersim{
 
         auto worker_row = [&](size_t r) {
             const size_t a = rows[r];
-
-            // (1) Target-only simulation: T_final and free primer per cycle.
-            std::vector<pairing> single{pairings_in[a]};
-            std::vector<double> conc1{address_conc[a]};
-            std::vector<double> ovr1;
-            if (!ovr.empty()) ovr1.push_back(ovr[a]);
-            std::vector<double> finals, trace;
-            sim_pcr(single, NULL, 0, C, temp_c_profile, conc1,
-                    primer_f_conc, primer_r_conc, mv_conc, dv_conc, dntp_conc,
-                    /*log_cycles=*/false, &finals, &ovr1, &trace);
-            const double T_final = finals[0];
-
-            // Per-cycle extension efficiency at the target's own sites,
-            // g[k][X][P]: primer X extending a strand whose 3' end is P^rc.
-            address_k_conc kca;
-            fill_address_k(kca, pairings_in, a, a, ovr);
-            std::vector<double> g(4 * (size_t)C);
-            for (unsigned int k = 0; k < C; k++) {
-                const double tc = temp_c_profile[k];
-                const double cF = trace[2*k], cR = trace[2*k+1];
-                const double KFf = productive_K(kca.dhds_primer_f_addr_frc_3p, tc);
-                const double KRf = productive_K(kca.dhds_primer_r_addr_frc_3p, tc);
-                const double KFr = productive_K(kca.dhds_primer_f_addr_rrc_3p, tc);
-                const double KRr = productive_K(kca.dhds_primer_r_addr_rrc_3p, tc);
-                const double df = 1.0 + KFf*cF + KRf*cR;
-                const double dr = 1.0 + KFr*cF + KRr*cR;
-                g[4*k + 0] = KFf*cF/df * kca.p_extend_primer_f_addr_frc;  // F on F^rc
-                g[4*k + 1] = KFr*cF/dr * kca.p_extend_primer_f_addr_rrc;  // F on R^rc
-                g[4*k + 2] = KRf*cR/df * kca.p_extend_primer_r_addr_frc;  // R on F^rc
-                g[4*k + 3] = KRr*cR/dr * kca.p_extend_primer_r_addr_rrc;  // R on R^rc
-            }
-
-            // (2) Off-target recursion for every other address.
+            TargetRun tr;
+            target_run(pairings_in, a, temp_c_profile, address_conc[a],
+                       primer_f_conc, primer_r_conc, mv_conc, dv_conc, dntp_conc, tr);
             double wsum = 0.0;
-            address_k_conc kci;
             for (size_t i = 0; i < N; i++) {
                 if (i == a) continue;
-                fill_address_k(kci, pairings_in, a, i, ovr);
-                const double O = address_conc[i];
-                double H[2][2] = {{0,0},{0,0}};   // [P][s], s: 0 = F_i^rc site, 1 = R_i^rc site
-                double Cv[2][2] = {{0,0},{0,0}};  // [Q][P]: 5' Q, 3' P^rc
-                double KFf=0, KRf=0, KFr=0, KRr=0, prev_tc = NAN;
-                for (unsigned int k = 0; k < C; k++) {
-                    const double tc = temp_c_profile[k];
-                    if (tc != prev_tc) {
-                        KFf = productive_K(kci.dhds_primer_f_addr_frc_3p, tc);
-                        KRf = productive_K(kci.dhds_primer_r_addr_frc_3p, tc);
-                        KFr = productive_K(kci.dhds_primer_f_addr_rrc_3p, tc);
-                        KRr = productive_K(kci.dhds_primer_r_addr_rrc_3p, tc);
-                        prev_tc = tc;
-                    }
-                    const double cF = trace[2*k], cR = trace[2*k+1];
-                    const double df = 1.0 + KFf*cF + KRf*cR;
-                    const double dr = 1.0 + KFr*cF + KRr*cR;
-                    // a[X][s]: primer X extending i's native site s
-                    const double av[2][2] = {
-                        { KFf*cF/df * kci.p_extend_primer_f_addr_frc,
-                          KFr*cF/dr * kci.p_extend_primer_f_addr_rrc },
-                        { KRf*cR/df * kci.p_extend_primer_r_addr_frc,
-                          KRr*cR/dr * kci.p_extend_primer_r_addr_rrc } };
-                    const double *gk = &g[4*k];   // gk[2*X + P]
-                    double dH[2][2], dC[2][2] = {{0,0},{0,0}};
-                    for (int P = 0; P < 2; P++) {
-                        // Original R-strand (3' F_i^rc) -> product ends in R_i^rc;
-                        // original F-strand (3' R_i^rc) -> product ends in F_i^rc.
-                        dH[P][1] = av[P][0] * O;
-                        dH[P][0] = av[P][1] * O;
-                    }
-                    for (int Q = 0; Q < 2; Q++)
-                        for (int P = 0; P < 2; P++) {
-                            // H (5' P) copied by Q at its native site -> C[Q][P]
-                            dC[Q][P] += av[Q][0]*H[P][0] + av[Q][1]*H[P][1];
-                            // C[Q][P] (3' P^rc) copied by X -> C[X][Q]
-                            for (int X = 0; X < 2; X++)
-                                dC[X][Q] += gk[2*X + P] * Cv[Q][P];
-                        }
-                    for (int u = 0; u < 2; u++)
-                        for (int v = 0; v < 2; v++) {
-                            H[u][v] += dH[u][v];
-                            Cv[u][v] += dC[u][v];
-                        }
-                }
-                const double total = 2.0*O + H[0][0] + H[0][1] + H[1][0] + H[1][1]
-                                   + Cv[0][0] + Cv[0][1] + Cv[1][0] + Cv[1][1];
-                const double w = total / T_final;
+                const double w = offtarget_conc(pairings_in, a, i, tr, temp_c_profile,
+                                                address_conc[i]) / tr.T_final;
                 (*weights_out)[r * N + i] = w;
                 wsum += w;
             }
@@ -1139,6 +1186,101 @@ namespace primersim{
             });
         }
         for (auto &th : pool) th.join();
+    }
+
+
+    // Step 1 of predict_all for run `a`: simulate the target alone.
+    void Primeanneal::target_run(const std::vector<pairing> &pairings_in, size_t a, const std::vector<double> &temp_c_profile, double conc_a, double primer_f_conc, double primer_r_conc, double mv_conc, double dv_conc, double dntp_conc, TargetRun &out){
+        const std::vector<double> &ovr = address_p_extend_override;
+        const unsigned int C = (unsigned int)temp_c_profile.size();
+        std::vector<pairing> single{pairings_in[a]};
+        std::vector<double> conc1{conc_a};
+        std::vector<double> ovr1;
+        if (!ovr.empty()) ovr1.push_back(ovr.at(a));
+        std::vector<double> finals;
+        out.trace.clear();
+        sim_pcr(single, NULL, 0, C, temp_c_profile, conc1,
+                primer_f_conc, primer_r_conc, mv_conc, dv_conc, dntp_conc,
+                /*log_cycles=*/false, &finals, &ovr1, &out.trace);
+        out.T_final = finals[0];
+
+        // Per-cycle extension efficiency at the target's own sites,
+        // g[k][X][P]: primer X extending a strand whose 3' end is P^rc.
+        address_k_conc kca;
+        fill_address_k(kca, pairings_in, a, a, ovr);
+        out.g.assign(4 * (size_t)C, 0.0);
+        for (unsigned int k = 0; k < C; k++) {
+            const double tc = temp_c_profile[k];
+            const double cF = out.trace[2*k], cR = out.trace[2*k+1];
+            const double KFf = productive_K(kca.dhds_primer_f_addr_frc_3p, tc);
+            const double KRf = productive_K(kca.dhds_primer_r_addr_frc_3p, tc);
+            const double KFr = productive_K(kca.dhds_primer_f_addr_rrc_3p, tc);
+            const double KRr = productive_K(kca.dhds_primer_r_addr_rrc_3p, tc);
+            const double df = 1.0 + KFf*cF + KRf*cR;
+            const double dr = 1.0 + KFr*cF + KRr*cR;
+            out.g[4*k + 0] = KFf*cF/df * kca.p_extend_primer_f_addr_frc;  // F on F^rc
+            out.g[4*k + 1] = KFr*cF/dr * kca.p_extend_primer_f_addr_rrc;  // F on R^rc
+            out.g[4*k + 2] = KRf*cR/df * kca.p_extend_primer_r_addr_frc;  // R on F^rc
+            out.g[4*k + 3] = KRr*cR/dr * kca.p_extend_primer_r_addr_rrc;  // R on R^rc
+        }
+    }
+
+    // Step 2 of predict_all: final F+R concentration of off-target address
+    // i in the run of address a (10-state recursion; see predict_all).
+    double Primeanneal::offtarget_conc(const std::vector<pairing> &pairings_in, size_t a, size_t i, const TargetRun &tr, const std::vector<double> &temp_c_profile, double conc_i){
+        const std::vector<double> &ovr = address_p_extend_override;
+        const unsigned int C = (unsigned int)temp_c_profile.size();
+        const std::vector<double> &trace = tr.trace;
+        const std::vector<double> &g = tr.g;
+        address_k_conc kci;
+        fill_address_k(kci, pairings_in, a, i, ovr);
+        const double O = conc_i;
+        double H[2][2] = {{0,0},{0,0}};   // [P][s], s: 0 = F_i^rc site, 1 = R_i^rc site
+        double Cv[2][2] = {{0,0},{0,0}};  // [Q][P]: 5' Q, 3' P^rc
+        double KFf=0, KRf=0, KFr=0, KRr=0, prev_tc = NAN;
+        for (unsigned int k = 0; k < C; k++) {
+            const double tc = temp_c_profile[k];
+            if (tc != prev_tc) {
+                KFf = productive_K(kci.dhds_primer_f_addr_frc_3p, tc);
+                KRf = productive_K(kci.dhds_primer_r_addr_frc_3p, tc);
+                KFr = productive_K(kci.dhds_primer_f_addr_rrc_3p, tc);
+                KRr = productive_K(kci.dhds_primer_r_addr_rrc_3p, tc);
+                prev_tc = tc;
+            }
+            const double cF = trace[2*k], cR = trace[2*k+1];
+            const double df = 1.0 + KFf*cF + KRf*cR;
+            const double dr = 1.0 + KFr*cF + KRr*cR;
+            // a[X][s]: primer X extending i's native site s
+            const double av[2][2] = {
+                { KFf*cF/df * kci.p_extend_primer_f_addr_frc,
+                  KFr*cF/dr * kci.p_extend_primer_f_addr_rrc },
+                { KRf*cR/df * kci.p_extend_primer_r_addr_frc,
+                  KRr*cR/dr * kci.p_extend_primer_r_addr_rrc } };
+            const double *gk = &g[4*k];   // gk[2*X + P]
+            double dH[2][2], dC[2][2] = {{0,0},{0,0}};
+            for (int P = 0; P < 2; P++) {
+                // Original R-strand (3' F_i^rc) -> product ends in R_i^rc;
+                // original F-strand (3' R_i^rc) -> product ends in F_i^rc.
+                dH[P][1] = av[P][0] * O;
+                dH[P][0] = av[P][1] * O;
+            }
+            for (int Q = 0; Q < 2; Q++)
+                for (int P = 0; P < 2; P++) {
+                    // H (5' P) copied by Q at its native site -> C[Q][P]
+                    dC[Q][P] += av[Q][0]*H[P][0] + av[Q][1]*H[P][1];
+                    // C[Q][P] (3' P^rc) copied by X -> C[X][Q]
+                    for (int X = 0; X < 2; X++)
+                        dC[X][Q] += gk[2*X + P] * Cv[Q][P];
+                }
+            for (int u = 0; u < 2; u++)
+                for (int v = 0; v < 2; v++) {
+                    H[u][v] += dH[u][v];
+                    Cv[u][v] += dC[u][v];
+                }
+        }
+        const double total = 2.0*O + H[0][0] + H[0][1] + H[1][0] + H[1][1]
+                           + Cv[0][0] + Cv[0][1] + Cv[1][0] + Cv[1][1];
+        return total;
     }
 
 

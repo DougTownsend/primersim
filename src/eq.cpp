@@ -73,9 +73,12 @@ namespace primersim{
             B1 = k[K_RX]*c[X] + k[K_RH] + 1.0;
             B2 = k[K_FX]*c[X] + k[K_FH] + 1.0;
 
-            // Decoupled initial guesses (exact when k_FR = 0)
-            f = (-B2 + std::sqrt(B2*B2 + 8.0*k[K_FF]*c0[F])) / (4.0*k[K_FF]);
-            r = (-B1 + std::sqrt(B1*B1 + 8.0*k[K_RR]*c0[R])) / (4.0*k[K_RR]);
+            // Decoupled initial guesses (exact when k_FR = 0): the positive
+            // root of 2K x^2 + B x - c0 = 0, in rationalized form so that it
+            // stays finite (x = c0/B) when K = 0 — a primer with no
+            // self-dimer, which thal reports as dH = +inf.
+            f = 2.0*c0[F] / (B2 + std::sqrt(B2*B2 + 8.0*k[K_FF]*c0[F]));
+            r = 2.0*c0[R] / (B1 + std::sqrt(B1*B1 + 8.0*k[K_RR]*c0[R]));
 
             for (int iter = 0; iter < max_iter; ++iter) {
                 F1 = 2.0*k[K_RR]*r*r + (B1 + k[K_FR]*f)*r - c0[R];

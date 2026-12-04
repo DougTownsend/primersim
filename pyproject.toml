@@ -11,4 +11,4 @@ dependencies = ["numpy"]
 license = { text = "Proprietary" }
 
 [tool.setuptools]
-packages = ["primersim"]
+packages = ["primersim", "primersim.design"]

@@ -19,10 +19,12 @@
 #include <cmath>
 
 #include "eq.hpp"
+#include "design.hpp"
 
 namespace py = pybind11;
 using primersim::Primeanneal;
 using primersim::pairing;
+using primersim::Design;
 
 // One address from Python, as a (f_idx, r_idx, f_rc, r_rc) tuple. Python
 // has already resolved "<idx>r" tokens into indices + rc flags.
@@ -57,6 +59,20 @@ public:
         pa_.read_primer_pool(primers_file.c_str());
         if (pa_.primer_pool.empty())
             throw std::runtime_error("no primers read from '" + primers_file + "'");
+        rebuild_cache();
+    }
+
+    // Build from in-memory sequences instead of a primers file.
+    Engine(const std::vector<std::string> &seqs, double mv, double dv,
+           double dntp, unsigned int num_cpu)
+        : mv_(mv), dv_(dv), dntp_(dntp) {
+        if (seqs.empty()) throw std::invalid_argument("no sequences given");
+        for (const auto &sq : seqs)
+            for (char c : sq)
+                if (c != 'A' && c != 'C' && c != 'G' && c != 'T')
+                    throw std::invalid_argument("sequences must be ACGT");
+        pa_.num_cpu = num_cpu > 0 ? num_cpu : 1;
+        pa_.set_primer_pool(seqs);
         rebuild_cache();
     }
 
@@ -272,9 +288,77 @@ private:
 PYBIND11_MODULE(_core, m) {
     m.doc() = "C++ core for primersim (PCR equilibrium simulator).";
 
+    py::class_<Design>(m, "Design")
+        .def(py::init([](const std::vector<std::string> &seqs, double mv, double dv,
+                         double dntp, const std::vector<double> &temp_profile,
+                         double address_conc, double primer_f, double primer_r,
+                         unsigned int threads, int score_kind) {
+                 py::gil_scoped_release nogil;
+                 return new Design(seqs, mv, dv, dntp, temp_profile, address_conc,
+                                   primer_f, primer_r, threads, score_kind);
+             }),
+             py::arg("seqs"), py::arg("mv"), py::arg("dv"), py::arg("dntp"),
+             py::arg("temp_profile"), py::arg("address_conc"),
+             py::arg("primer_f"), py::arg("primer_r"), py::arg("threads"),
+             py::arg("score_kind"))
+        .def("num_primers", &Design::num_primers)
+        .def("sequence", &Design::sequence, py::arg("p"))
+        .def("set_sequence", [](Design &d, size_t p, const std::string &seq) {
+                 py::gil_scoped_release nogil;
+                 d.set_sequence(p, seq);
+             }, py::arg("p"), py::arg("seq"))
+        .def("set_addresses", [](Design &d, const std::vector<AddrTuple> &addrs) {
+                 auto pr = to_pairings(addrs);
+                 py::gil_scoped_release nogil;
+                 d.set_addresses(pr);
+             }, py::arg("addresses"))
+        .def("set_address", [](Design &d, size_t k, const AddrTuple &a) {
+                 auto pr = to_pairings({a});
+                 py::gil_scoped_release nogil;
+                 d.set_address(k, pr[0]);
+             }, py::arg("k"), py::arg("address"))
+        .def("num_addresses", &Design::num_addresses)
+        .def("address", [](const Design &d, size_t k) {
+                 const pairing &p = d.address(k);
+                 return AddrTuple(p.f_idx, p.r_idx, p.f_rc, p.r_rc);
+             }, py::arg("k"))
+        .def("address_log10_ratios", &Design::address_log10_ratios)
+        .def("primer_scores", &Design::primer_scores)
+        .def("weights", [](const Design &d) {
+                 const size_t N = d.num_addresses();
+                 py::array_t<double> w({N, N});
+                 if (N) std::copy(d.weights().begin(), d.weights().end(), w.mutable_data());
+                 return w;
+             })
+        .def("cache_total", [](const Design &d, int a, int b) {
+                 const size_t M = 2 * d.num_primers();
+                 if (a < 0 || b < 0 || (size_t)a >= M || (size_t)b >= M)
+                     throw std::out_of_range("slot out of range");
+                 size_t lo = std::min(a, b), hi = std::max(a, b);
+                 const auto &e = d.pa.dimer_cache[lo * (2*M - lo - 1) / 2 + hi];
+                 return std::make_tuple((double)e.dh, (double)e.ds);
+             }, py::arg("a"), py::arg("b"))
+        .def("cache_3p", [](const Design &d, int a, int b) {
+                 const size_t M = 2 * d.num_primers();
+                 if (a < 0 || b < 0 || (size_t)a >= M || (size_t)b >= M)
+                     throw std::out_of_range("slot out of range");
+                 const auto &e = d.pa.dimer_3p_cache[(size_t)a * M + b];
+                 return std::make_tuple((double)e.dh, (double)e.ds);
+             }, py::arg("a"), py::arg("b"))
+        .def("hairpin", [](const Design &d, int s) {
+                 const auto &e = d.pa.hairpin_cache.at(s);
+                 return std::make_tuple((double)e.dh, (double)e.ds);
+             }, py::arg("slot"))
+        .def("commit", &Design::commit)
+        .def("rollback", &Design::rollback)
+        .def("pending", &Design::pending);
+
     py::class_<Engine>(m, "Engine")
         .def(py::init<const std::string &, double, double, double, unsigned int>(),
              py::arg("primers_file"), py::arg("mv"), py::arg("dv"),
+             py::arg("dntp"), py::arg("num_cpu"))
+        .def(py::init<const std::vector<std::string> &, double, double, double, unsigned int>(),
+             py::arg("seqs"), py::arg("mv"), py::arg("dv"),
              py::arg("dntp"), py::arg("num_cpu"))
         .def("num_primers", &Engine::num_primers)
         .def("primer_seq", &Engine::primer_seq, py::arg("i"))

@@ -25,6 +25,7 @@ ext_modules = [
             "src/eq.cpp",
             "src/sim.cpp",
             "src/address_eval.cpp",
+            "src/design.cpp",
             "src/pybind.cpp",
         ],
         include_dirs=["include"],

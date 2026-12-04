@@ -225,6 +225,17 @@ namespace primersim{
             void print_state(std::string out_filename, std::string s);
     };
 
+    // Result of simulating one address's target on its own: the final F+R
+    // target concentration, the free-primer trace (c_F, c_R after each
+    // cycle's solve_eq, interleaved) and the per-cycle extension efficiency
+    // at the target's own sites, g[4k + 2X + P] = primer X (0=F, 1=R)
+    // extending a strand whose 3' end is P^rc (0=F^rc, 1=R^rc).
+    struct TargetRun {
+        double T_final = 0.0;
+        std::vector<double> trace;
+        std::vector<double> g;
+    };
+
     class Primeanneal{
         public:
             struct primer_info{
@@ -280,6 +291,12 @@ namespace primersim{
             //   idx(a, b) = a*M + b
             // Same M as dimer_cache. Populated alongside dimer_cache.
             std::vector<dh_ds_cache_entry> dimer_3p_cache;
+            // Hairpin dH/dS per slot (2*primer_idx + kind), computed with the
+            // same thal settings as the dimer caches (temp 55 C). sim_pcr uses
+            // it when the cations it is called with match the cache's.
+            std::vector<dh_ds_cache_entry> hairpin_cache;
+            // Cations/temperature the caches were last built with.
+            double cache_mv = -1, cache_dv = -1, cache_dntp = -1, cache_temp_c = 55.0;
             unsigned int address_index;
             std::mutex addr_mtx;
             std::mutex outfile_mtx;
@@ -389,6 +406,19 @@ namespace primersim{
             void compute_cycle_K(address_k_conc &kc, double tc);
             // 3'-anchored K including dh_3p_offset (0 for non-finite input).
             Real productive_K(const ThalReal v[2], double tc);
+            // Replace the whole primer pool from in-memory sequences (the
+            // caches must then be rebuilt with populate_dimer_cache).
+            void set_primer_pool(const std::vector<std::string> &seqs);
+            // Replace primer p's sequence and recompute every cache entry
+            // that involves either of its slots (total, 3', hairpin), using
+            // the cations of the last populate_dimer_cache. `threads` workers.
+            void update_primer(size_t p, const std::string &seq, unsigned int threads, bool full = true);
+            // full=false: recompute only the total cache (3' cache and hairpins left stale).
+            // Indices of every total-cache / 3'-cache entry touching primer p.
+            void primer_cache_indices(size_t p, std::vector<size_t> *total_idx, std::vector<size_t> *p3_idx) const;
+            // predict_all building blocks (see sim.cpp).
+            void target_run(const std::vector<pairing> &pairings_in, size_t a, const std::vector<double> &temp_c_profile, double conc_a, double primer_f_conc, double primer_r_conc, double mv_conc, double dv_conc, double dntp_conc, TargetRun &out);
+            double offtarget_conc(const std::vector<pairing> &pairings_in, size_t a, size_t i, const TargetRun &tr, const std::vector<double> &temp_c_profile, double conc_i);
             void update_strand_concs(EQ &eq, int i, int addr, const std::vector<double> &temp_c_profile, int cycle, int end5, int end3);
             void calc_strand_bindings(EQ &eq, const std::vector<double> &temp_c_profile, int i, int cycle, int addr, int end5, int end3,
                                        Real &nonspec_total, Real &sum_f_weighted, Real &sum_r_weighted);

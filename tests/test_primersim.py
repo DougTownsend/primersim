@@ -309,6 +309,48 @@ def test_target_yield_independent_of_pool():
     assert change < 1e-9, change
 
 
+def test_no_self_dimer_primer():
+    """A primer with no self-dimer (thal: dH = +inf, so K_FF = 0) must not
+    turn the simulation into NaN. solve_eq's starting guess used to divide
+    by K_FF. Real case found by the phase-three pilot."""
+    seqs = ["CGCCTCGTTTGAGCATTGCG", "TGTGTGGGTGTGGGTGGTGT",
+            "GGGTGGTTGGGTTGGGTTGT", "ACTGCCTCAAGCCTGCCCAA"]
+    sim = Simulator(seqs, mv=50.0, dv=1.5, dntp=0.8, num_cpu=1)
+    assert math.isinf(sim.get_cache_entry(2, 2, "total")[0])  # really no structure
+    sim.set_addresses([(1, 2), (0, 1), (2, 3), (0, 3)])
+    sim.set_address_conc(6e-17); sim.set_primer_conc(PRIMER); sim.set_temperature(63.0)
+    res = sim.simulate_all(cycles=CYCLES)
+    pred = sim.predict_ratio(cycles=CYCLES)
+    assert all(math.isfinite(x) and x > 0 for x in res.ratios), res.ratios
+    worst = max(relerr(p, s) for p, s in zip(pred.ratios, res.ratios))
+    print(f"  K_FF = 0 primers: all ratios finite; predict vs simulate worst relerr {worst:.1e}")
+    assert worst < 1e-5, worst
+
+
+def test_fr_swap_symmetry():
+    """Swapping every address's F and R primers relabels the same amplicon,
+    so ratios and the concentration matrix must be unchanged. Guards the
+    fill_address_k bug where primer R's non-productive (sequestration)
+    constants were fetched with slot code 1 (F^rc) instead of 2 (R); that
+    broke symmetry by ~13% at low template and ~100% near plateau."""
+    pairs = read_pairings(PAIRINGS)[:20]
+    for conc in (DNA_TOTAL / 20, 1e-11):          # below and near plateau
+        out = []
+        for addrs in (pairs, [(r, f) for f, r in pairs]):
+            sim = Simulator(PRIMERS, mv=MV, dv=DV, dntp=DNTP, num_cpu=8)
+            sim.set_addresses(addrs)
+            sim.set_address_conc(conc)
+            sim.set_primer_conc(PRIMER)
+            sim.set_temperature(TEMP)
+            out.append(sim.simulate_all(cycles=CYCLES))
+        a, b = out
+        rr = max(relerr(x, y) for x, y in zip(a.ratios, b.ratios))
+        cm = max(relerr(x, y) for ra, rb in zip(a.concentrations, b.concentrations)
+                 for x, y in zip(ra, rb))
+        print(f"  F<->R swap, template {conc:.1e}: ratio relerr {rr:.1e}, matrix relerr {cm:.1e}")
+        assert rr < 1e-10 and cm < 1e-10, (conc, rr, cm)
+
+
 def main():
     if not os.path.exists(REGRESSION):
         sys.exit(f"missing {REGRESSION}; run `make && ./test_eq 24` first")
@@ -317,7 +359,9 @@ def main():
                  "test_token_parsing", "test_p_extend_model",
                  "test_predict_ratio", "test_predict_subset",
                  "test_label_aware_3p_site",
-                 "test_target_yield_independent_of_pool"):
+                 "test_target_yield_independent_of_pool",
+                 "test_no_self_dimer_primer",
+                 "test_fr_swap_symmetry"):
         try:
             print(f"[{name}]")
             globals()[name]()

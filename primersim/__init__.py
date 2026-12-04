@@ -163,8 +163,9 @@ class Simulator:
 
     Parameters
     ----------
-    primers_file : str
-        Path to a primer pool file (one ACGT sequence per line).
+    primers_file : str or sequence of str
+        Path to a primer pool file (one ACGT sequence per line), or the
+        primer sequences themselves.
     mv, dv, dntp : float
         Monovalent cation, divalent cation, and dNTP concentrations. These
         are baked into the dH/dS cache at construction; changing them later
@@ -173,14 +174,18 @@ class Simulator:
         Default worker-thread count for :meth:`simulate_all`.
     """
 
-    def __init__(self, primers_file: str, mv: float, dv: float, dntp: float,
+    def __init__(self, primers_file: Union[str, Sequence[str]], mv: float, dv: float, dntp: float,
                  num_cpu: int, dh_3p_offset: float = 0.0,
                  p_extend_model: Optional[str] = None,
                  p_extend_exponent: float = 1.0,
                  p_extend_threshold: float = 10.0,
                  p_extend_floor: float = 0.0):
-        self._engine = _core.Engine(primers_file, float(mv), float(dv),
-                                    float(dntp), int(num_cpu))
+        if isinstance(primers_file, (str, bytes)) or hasattr(primers_file, "__fspath__"):
+            self._engine = _core.Engine(str(primers_file), float(mv), float(dv),
+                                        float(dntp), int(num_cpu))
+        else:
+            self._engine = _core.Engine([str(x) for x in primers_file], float(mv),
+                                        float(dv), float(dntp), int(num_cpu))
         self._num_cpu = int(num_cpu)
         self._mv, self._dv, self._dntp = float(mv), float(dv), float(dntp)
         if dh_3p_offset:
