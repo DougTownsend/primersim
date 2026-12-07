@@ -113,6 +113,152 @@ def test_rollback_exact():
     print("  3 moves then rollback: caches, scores, weights, addresses bit-identical")
 
 
+def test_rowsum_incremental_matches_fresh():
+    """Incremental row sums (with the periodic full recompute) after many
+    committed and rolled-back moves equal a fresh build's."""
+    rng = random.Random(4)
+    d = make_design(SEQS, -1)
+    d.set_addresses(ADDRS)
+    seqs, addrs = list(SEQS), list(ADDRS)
+    n_moves = 3 * len(ADDRS) + 5               # crosses several full recomputes
+    for _ in range(n_moves):
+        if rng.random() < 0.7:
+            p = rng.randrange(len(seqs))
+            s = mutate(seqs[p], rng)
+            d.set_sequence(p, s)
+            if rng.random() < 0.6:
+                d.commit(); seqs[p] = s
+            else:
+                d.rollback()
+        else:
+            k = rng.randrange(len(addrs))
+            f, r = rng.sample(range(len(seqs)), 2)
+            d.set_address(k, (f, r, False, False))
+            if rng.random() < 0.6:
+                d.commit(); addrs[k] = (f, r, False, False)
+            else:
+                d.rollback()
+    fresh = make_design(seqs, -1)
+    fresh.set_addresses(addrs)
+    assert np.array_equal(d.weights(), fresh.weights()), "weights differ from a fresh build"
+    q, qf = np.array(d.address_log10_ratios()), np.array(fresh.address_log10_ratios())
+    worst = float(np.max(np.abs(q - qf)))
+    assert worst < 1e-10, worst
+    print(f"  {n_moves} mixed moves (commit/rollback): weights identical to a fresh build, "
+          f"log10 ratios within {worst:.1e}")
+
+
+def test_seq_conflicts():
+    """seq_conflicts(p, seq) is true exactly when p taking seq would make
+    some address's F and R sequences equal (brute force over addresses);
+    and repeated candidate batches of varying size (the persistent worker
+    pool, reused overlay buffers) still match set_sequence."""
+    d = make_design(SEQS, -1)
+    d.set_addresses(ADDRS)
+    rng = random.Random(9)
+    seqs = list(SEQS)
+    n_true = 0
+    for p in range(len(seqs)):
+        for q in range(len(seqs)):
+            want = any((f == p and seqs[r] == seqs[q]) or (r == p and seqs[f] == seqs[q])
+                       for f, r, _, _ in ADDRS)
+            assert d.seq_conflicts(p, seqs[q]) == want, (p, q)
+            n_true += want
+    assert n_true > 0
+    b = make_design(SEQS, -1)
+    b.set_addresses(ADDRS)
+    for size in (1, 7, 2, 12, 3):
+        cands = [(p, mutate(seqs[p], rng)) for p in (rng.randrange(len(seqs)) for _ in range(size))]
+        got = d.evaluate_candidates(cands)
+        t = d.batch_timing()
+        assert set(t) == {"prep_wall", "prep_cpu", "thal_wall", "thal_cpu", "score_wall", "score_cpu"}
+        for (p, sq), q in zip(cands, got):
+            b.set_sequence(p, sq)
+            assert np.array_equal(np.asarray(q), np.array(b.address_log10_ratios())), (size, p)
+            b.rollback()
+    print(f"  {n_true} conflicting (p, seq) pairs found exactly; batch sizes 1-12 match")
+
+
+def test_candidates_match_set_sequence():
+    """evaluate_candidates gives, per candidate, exactly the objective that
+    set_sequence would produce (bitwise), and apply_candidate leaves the
+    design in exactly set_sequence's state. Covers pair ratios (crossing the
+    periodic full row-sum recompute), total-K scores and 3'-K scores."""
+    rng = random.Random(6)
+    cases = [(-1, True), (0, False), (1, False)]
+    for score_kind, with_addrs in cases:
+        a, b = make_design(SEQS, score_kind), make_design(SEQS, score_kind)
+        if with_addrs:
+            a.set_addresses(ADDRS); b.set_addresses(ADDRS)
+        read = (lambda d: np.array(d.address_log10_ratios())) if with_addrs \
+            else (lambda d: np.array(d.primer_scores()))
+        seqs = list(SEQS)
+        steps = 2 * len(ADDRS) + 3
+        for step in range(steps):
+            cands = []
+            for _ in range(5):
+                p = rng.randrange(len(seqs))
+                cands.append((p, mutate(seqs[p], rng, rng.choice([1, 2, 3]))))
+            got = a.evaluate_candidates(cands)
+            for (p, sq), q in zip(cands, got):
+                b.set_sequence(p, sq)
+                want = read(b)
+                b.rollback()
+                assert np.array_equal(np.asarray(q), want), \
+                    (score_kind, step, float(np.max(np.abs(np.asarray(q) - want))))
+            c = rng.randrange(len(cands))
+            a.apply_candidate(c); a.commit()
+            b.set_sequence(*cands[c]); b.commit()
+            seqs[cands[c][0]] = cands[c][1]
+            assert np.array_equal(read(a), read(b))
+        assert cache_snapshot(a) == cache_snapshot(b)
+        if with_addrs:
+            assert np.array_equal(a.weights(), b.weights())
+        else:
+            assert list(a.primer_scores()) == list(b.primer_scores())
+        # Batch is invalidated by any state change.
+        a.evaluate_candidates([(0, mutate(seqs[0], rng))])
+        a.set_sequence(1, mutate(seqs[1], rng)); a.rollback()
+        try:
+            a.apply_candidate(0)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("stale candidate batch was applied")
+    print(f"  score_kind -1 (pairs), 0, 1: every candidate bit-identical to set_sequence; "
+          f"{steps} applied candidates leave identical caches and objectives")
+
+
+def test_sls_batch_matches_serial():
+    """run_sls with parallel candidate evaluation follows exactly the serial
+    trajectory (same moves, same F), for arm B and arm A."""
+    from primersim.design import Conditions
+    from primersim.design.problems import PairProblem, PrimerProblem
+    from primersim.design.search import run_sls
+    from primersim.design.seqs import SeqRules
+    L = len(SEQS[0])
+    rules = SeqRules(length=L, gc_min=0, gc_max=L)
+    cond = Conditions(ta=TA)
+    addrs = [(2 * k, 2 * k + 1) for k in range(len(SEQS) // 2)]
+    for arm in ("B", "A"):
+        out = []
+        for batch in (False, True):
+            if arm == "B":
+                prob = PairProblem(SEQS, addrs, cond, rules, allow_seq=True, threads=4,
+                                   allow_pointer=False)
+                tau = 0.15
+            else:
+                prob = PrimerProblem(SEQS, cond, rules, score_kind=0, threads=4)
+                tau = 0.35
+            res = run_sls(prob, tau, 1e9, random.Random(11), m=8, noise=0.1,
+                          batch=batch, max_steps=30)
+            out.append((res["best_F"], res["evals"], res["accepted"],
+                        res["best"]["sequences"], prob.sequences(), list(prob.q())))
+        assert out[0] == out[1], f"arm {arm}: batch and serial trajectories differ"
+        print(f"  arm {arm}: 30 SLS steps, {out[0][1]} evaluations: batch == serial "
+              f"(best_F {out[0][0]:.6f})")
+
+
 def predict_weights(seqs, addrs):
     sim = Simulator(seqs, mv=MV, dv=DV, dntp=DNTP, num_cpu=4)
     sim.set_addresses([(f, r) for f, r, _, _ in addrs])
@@ -225,6 +371,55 @@ def test_resume_from_checkpoint():
                   f"{again['best_F']:.3f}")
 
 
+def test_stop_signal_saves_and_resumes():
+    """SIGUSR1 / SIGTERM during a search (time-limit warning, preemption,
+    scancel): an unfinished checkpoint is written at once, SearchInterrupted
+    is raised (no result), and a resume continues from that checkpoint."""
+    import signal, tempfile, threading, time
+    from primersim.design.run import run_job
+    from primersim.design.search import (load_checkpoint, install_stop_signals,
+                                         clear_stop_signal, SearchInterrupted)
+    rules = {"length": 16, "gc_min": 6, "gc_max": 10}
+    old = {sg: signal.getsignal(sg) for sg in (signal.SIGTERM, signal.SIGUSR1)}
+    try:
+        install_stop_signals()
+        with tempfile.TemporaryDirectory() as tmp:
+            for arm, tau, sig in (("B", 0.15, signal.SIGUSR1), ("A", 0.35, signal.SIGTERM)):
+                ckpt = os.path.join(tmp, f"ckpt_sig_{arm}.json")
+                job = dict(arm=arm, variant="unique" if arm == "A" else None, alg="sls", N=6,
+                           seed=3, budget_s=60.0, tau=tau, params={"m": 4, "noise": 0.1, "w": 0.2},
+                           rules=rules, threads=2, evaluate=False, label=f"sig-{arm}",
+                           track={"checkpoint_path": ckpt, "checkpoint_min_interval_s": 10.0,
+                                  "checkpoint_max_interval_s": 300.0})
+                timer = threading.Timer(1.0, os.kill, (os.getpid(), sig))
+                t0 = time.time()
+                timer.start()
+                try:
+                    run_job(job)
+                except SearchInterrupted as e:
+                    assert e.args[0] == sig.name
+                else:
+                    raise AssertionError("search was not interrupted")
+                finally:
+                    timer.cancel()
+                took = time.time() - t0
+                assert took < 10, took
+                clear_stop_signal()
+                ck = load_checkpoint(ckpt)
+                assert not ck["final"] and ck["stop_reason"] is None
+                assert ck["evals"] > 0 and abs(ck["t"] - took) < 2.0
+                again = run_job(dict(job, budget_s=ck["t"] + 1.0, resume=ck))
+                assert again["stop_reason"] == "budget" and again["evals"] > ck["evals"]
+                assert again["best_F"] >= ck["best_F"] - 1e-9
+                assert load_checkpoint(ckpt)["final"]
+                print(f"  arm {arm}: {sig.name} after {took:.1f} s -> unfinished checkpoint "
+                      f"({ck['evals']} evals), resumed to {again['evals']} evals")
+    finally:
+        clear_stop_signal()
+        for sg, h in old.items():
+            signal.signal(sg, h)
+
+
 def test_plateau_stop_is_sticky():
     """A plateau rule that is met stops every algorithm promptly, including A'
     (hundreds of candidates per step, so the stop is first seen inside the
@@ -244,8 +439,12 @@ def test_plateau_stop_is_sticky():
 def main():
     failures = 0
     for name in ("test_cache_incremental_matches_fresh", "test_rollback_exact",
+                 "test_rowsum_incremental_matches_fresh",
+                 "test_seq_conflicts",
+                 "test_candidates_match_set_sequence", "test_sls_batch_matches_serial",
                  "test_pair_weights_match_predict_ratio", "test_primer_scores",
                  "test_homopolymer_limit", "test_resume_from_checkpoint",
+                 "test_stop_signal_saves_and_resumes",
                  "test_plateau_stop_is_sticky"):
         print(f"[{name}]")
         try:

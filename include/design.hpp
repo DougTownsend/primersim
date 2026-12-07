@@ -21,12 +21,16 @@
 #ifndef PRIMERSIM_DESIGN_HPP
 #define PRIMERSIM_DESIGN_HPP
 
+#include <array>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 #include "eq.hpp"
 
 namespace primersim {
+
+    class WorkerPool;   // persistent threads for evaluate_candidates (design.cpp)
 
     class Design {
         public:
@@ -36,11 +40,37 @@ namespace primersim {
                    double dntp, const std::vector<double> &temp_profile,
                    double address_conc, double primer_f, double primer_r,
                    unsigned int threads, int score_kind);
+            ~Design();
+            Design(const Design &) = delete;
+            Design &operator=(const Design &) = delete;
 
             size_t num_primers() const { return pa.primer_pool.size(); }
             std::string sequence(size_t p) const;
             // Replace primer p's sequence; updates caches and both objectives.
             void set_sequence(size_t p, const std::string &seq);
+
+            // Parallel candidate evaluation. Scores each candidate sequence
+            // move (p, seq) as if set_sequence(p, seq) had been applied to
+            // the current state, without changing anything: all candidates'
+            // thal calls run in one thread pool, then the candidates are
+            // scored concurrently. Returns, per candidate, the objective
+            // vector the move would produce: address_log10_ratios() if
+            // addresses are set, else primer_scores(). Bit-identical to
+            // set_sequence + read-out. Sequences must be valid ACGT and the
+            // caller must skip no-op moves (seq equal to the current one).
+            std::vector<std::vector<double>> evaluate_candidates(
+                const std::vector<std::pair<size_t, std::string>> &cands);
+            // Apply candidate c of the last evaluate_candidates call (state
+            // unchanged since) from its stored thal results: same effect and
+            // undo record as set_sequence, without repeating the thal calls.
+            void apply_candidate(size_t c);
+            // Wall and CPU seconds of the last evaluate_candidates call:
+            // {prep wall, prep cpu, thal wall, thal cpu, score wall, score cpu}
+            // (prep = overlay setup + hairpins; CPU is the whole process's).
+            const std::array<double, 6> &batch_timing() const { return batch_timing_; }
+            // True if replacing primer p's sequence by seq would make some
+            // address's F and R sequences equal.
+            bool seq_conflicts(size_t p, const std::string &seq) const;
 
             // Pair objective. set_addresses() (re)initializes it and clears
             // the undo log; set_address() changes one address.
@@ -73,6 +103,7 @@ namespace primersim {
             std::vector<TargetRun> targets_;
             std::vector<double> W_;       // N x N, row-major
             std::vector<double> rowsum_;
+            size_t incremental_refreshes_ = 0;  // since the last full rowsum_ recompute
 
             // primer-score objective
             std::vector<double> K_;        // M x M symmetric
@@ -82,11 +113,24 @@ namespace primersim {
 
             std::vector<std::function<void()>> undo_;
 
+            // Last evaluate_candidates batch, valid while gen_ == batch_gen_.
+            std::vector<Primeanneal::SlotOverlay> batch_;
+            unsigned long long gen_ = 0, batch_gen_ = ~0ULL;
+            std::array<double, 6> batch_timing_{};
+            std::unique_ptr<WorkerPool> pool_;   // created on first use
+
             double pair_K(size_t x, size_t y) const;
             double spec_dg(size_t p) const;
             void build_score();
             void refresh_score_slots(size_t p);
             void recompute_scores();
+            double score_value(double krow_f, double krow_r, double k_fr, double spec) const;
+            void set_sequence_impl(size_t p, const std::string &seq,
+                                   const Primeanneal::SlotOverlay *ov);
+            // Objective after replacing primer p, computed with the calling
+            // thread's overlay installed; reads the state, writes nothing.
+            std::vector<double> candidate_scores(size_t p) const;
+            std::vector<double> candidate_ratios(size_t p);
             void refresh_pairs(const std::vector<size_t> &changed);
     };
 

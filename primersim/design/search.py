@@ -50,6 +50,39 @@ from typing import Callable, Dict, List, Optional
 import numpy as np
 
 
+# ------------------------------------------------------------ stop signals
+# Slurm sends SIGTERM on preemption, scancel and the time limit (then SIGKILL
+# after KillWait, 30 s; 5 min grace for scavenger preemption), and SIGUSR1
+# when asked with --signal=B:USR1@<s>. A driver that calls
+# install_stop_signals() gets a clean stop: the next Tracker.out_of_time()
+# writes an unfinished checkpoint and raises SearchInterrupted, so a requeue
+# or the next segment resumes with nothing lost. Not installed by default.
+
+class SearchInterrupted(Exception):
+    """A stop signal arrived; the (unfinished) checkpoint has been written."""
+
+
+_STOP = {"signal": None}
+
+
+def install_stop_signals(names=("SIGTERM", "SIGUSR1")) -> None:
+    import signal
+
+    def handler(signum, frame):
+        _STOP["signal"] = signal.Signals(signum).name
+
+    for n in names:
+        signal.signal(getattr(signal, n), handler)
+
+
+def stop_requested() -> Optional[str]:
+    return _STOP["signal"]
+
+
+def clear_stop_signal() -> None:
+    _STOP["signal"] = None
+
+
 def load_checkpoint(path: str) -> Dict:
     """Read a checkpoint and the trace entries it covers (key "trace")."""
     with open(path) as fh:
@@ -165,6 +198,14 @@ class Tracker:
         # so a stop seen in an inner loop must still stop the main loop.
         if self.stopped:
             return True
+        if _STOP["signal"] is not None:
+            # Save everything (the best state is what a resume restarts from)
+            # and leave without a final checkpoint or a result.
+            t = self.elapsed()
+            if self.checkpoint_path is not None:
+                self.write_checkpoint(t)
+            self.progress(t, tag=f" INTERRUPTED ({_STOP['signal']}; checkpoint saved)")
+            raise SearchInterrupted(_STOP["signal"])
         t = self.elapsed()
         if t >= self.budget:
             self.stopped = True
@@ -380,14 +421,43 @@ def run_sa(problem, tau: float, budget_s: float, rng: random.Random,
 
 def run_sls(problem, tau: float, budget_s: float, rng: random.Random,
             w: float = 0.2, m: int = 8, noise: float = 0.05,
-            trace_every_s: float = 5.0, track: Optional[Dict] = None) -> Dict:
+            trace_every_s: float = 5.0, track: Optional[Dict] = None,
+            batch: bool = True, max_steps: Optional[int] = None) -> Dict:
+    """Each step scores the candidate moves of one unit and takes the best
+    (or, with probability `noise`, a random one). batch=True evaluates a
+    step's candidates together when they are all sequence moves and the
+    problem supports it (Problem.evaluate_seq_batch: all thal calls in one
+    thread pool, candidates scored concurrently); the trajectory is
+    identical to batch=False, which evaluates them one at a time.
+    max_steps (tests): also stop after that many accepted moves."""
     tr = Tracker(problem, tau, budget_s, trace_every_s, **(track or {}))
     q = problem.q()
     F = softmin(q, tau)
-    while not tr.out_of_time():
+    # Only if the loaded C++ module has it (new Python with an old build falls back).
+    can_batch = batch and hasattr(problem, "evaluate_seq_batch") \
+        and hasattr(getattr(problem, "design", None), "evaluate_candidates")
+    while not tr.out_of_time() and (max_steps is None or tr.accepted < max_steps):
         u = rng.randrange(problem.n_units()) if rng.random() < w else int(np.argmin(q))
+        moves = problem.unit_moves(u, rng, m=m)
+        if can_batch and moves and all(mv[0] == "seq" for mv in moves):
+            scored = []
+            for j, (mv, qc) in enumerate(zip(moves, problem.evaluate_seq_batch(moves))):
+                if qc is None:
+                    continue
+                tr.evals += 1
+                scored.append((softmin(qc, tau), mv, j))
+            if not scored:
+                continue
+            pick = rng.choice(scored) if rng.random() < noise else max(scored, key=lambda x: x[0])
+            problem.apply_batch(pick[2])
+            problem.commit()
+            q = problem.q()
+            F = softmin(q, tau)
+            tr.accepted += 1
+            tr.update(F, q)
+            continue
         scored = []
-        for mv in problem.unit_moves(u, rng, m=m):
+        for mv in moves:
             if tr.out_of_time():
                 break
             res = _evaluate(problem, mv, tau)

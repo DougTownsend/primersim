@@ -413,6 +413,47 @@ namespace primersim{
             // that involves either of its slots (total, 3', hairpin), using
             // the cations of the last populate_dimer_cache. `threads` workers.
             void update_primer(size_t p, const std::string &seq, unsigned int threads, bool full = true);
+
+            // ---- Candidate overlays (parallel candidate evaluation) ----
+            // Every cache entry and sequence that update_primer(p, seq, full)
+            // would write, held aside instead of written. While a thread has
+            // one installed (tl_overlay), the lookups below answer as if the
+            // update had been applied; the shared caches are never modified,
+            // so several threads can evaluate different candidates at once.
+            struct SlotOverlay {
+                size_t p = 0;
+                bool full = true;
+                std::string seq, rc;
+                std::vector<dh_ds_cache_entry> tot[2];   // total(s_j, b), any b
+                std::vector<dh_ds_cache_entry> row3[2];  // 3'(s_j, b)
+                std::vector<dh_ds_cache_entry> col3[2];  // 3'(b, s_j), b not in {s0, s1}
+                dh_ds_cache_entry hp[2];
+            };
+            // One thal call of an overlay, numbered as update_primer orders them.
+            struct OverlayTask { unsigned char kind, j; size_t b; };
+            static thread_local const SlotOverlay *tl_overlay;
+            // Size ov's arrays, set its sequences, and append its thal tasks
+            // (tasks may be null: then use run_overlay_unit instead).
+            void prepare_overlay(SlotOverlay &ov, size_t p, const std::string &seq, bool full,
+                                 std::vector<OverlayTask> *tasks) const;
+            // Run every task of slot j (0 = seq, 1 = rc) against b, i.e. the
+            // tasks prepare_overlay lists for (j, b); 0 <= b < 2 * pool size.
+            void run_overlay_unit(SlotOverlay &ov, unsigned char j, size_t b,
+                                  const thal_args &ta_any, const thal_args &ta_3p);
+            // Run one task (thread-safe; thal args from cache_thal_args).
+            void run_overlay_task(SlotOverlay &ov, const OverlayTask &t,
+                                  const thal_args &ta_any, const thal_args &ta_3p);
+            // Hairpins of ov's two slots (if update_primer would compute them).
+            void overlay_hairpins(SlotOverlay &ov);
+            // Write ov into the shared caches and primer pool, exactly as
+            // update_primer(ov.p, ov.seq, ov.full) would.
+            void install_overlay(const SlotOverlay &ov);
+            thal_args cache_thal_args() const;
+            // Cache lookups that honor this thread's overlay.
+            const dh_ds_cache_entry &total_at(size_t a, size_t b) const;
+            const dh_ds_cache_entry &p3_at(size_t a, size_t b) const;
+            const dh_ds_cache_entry &hairpin_at(size_t s) const;
+            const char *slot_seq(size_t s) const;
             // full=false: recompute only the total cache (3' cache and hairpins left stale).
             // Indices of every total-cache / 3'-cache entry touching primer p.
             void primer_cache_indices(size_t p, std::vector<size_t> *total_idx, std::vector<size_t> *p3_idx) const;

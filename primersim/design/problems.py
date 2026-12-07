@@ -90,6 +90,31 @@ class Problem:
     def sequences(self) -> List[str]:
         return [self.design.sequence(p) for p in range(self.design.num_primers())]
 
+    # Parallel candidate evaluation (sequence moves only). evaluate_seq_batch
+    # returns, per move, the q() the move would produce, or None where
+    # apply() would refuse it; nothing is applied. apply_batch(j) then
+    # applies move j of that batch (same state change and undo record as
+    # apply(), without repeating its thal calls).
+    def _seq_move_ok(self, move) -> bool:
+        raise NotImplementedError
+
+    def evaluate_seq_batch(self, moves) -> List[Optional[np.ndarray]]:
+        ok = [self._seq_move_ok(mv) for mv in moves]
+        cands = [(mv[1], mv[2]) for mv, o in zip(moves, ok) if o]
+        qs = list(self.design.evaluate_candidates(cands)) if cands else []
+        self._batch_index, out, c = {}, [], 0
+        for j, o in enumerate(ok):
+            if o:
+                self._batch_index[j] = c
+                out.append(qs[c])
+                c += 1
+            else:
+                out.append(None)
+        return out
+
+    def apply_batch(self, j: int) -> None:
+        self.design.apply_candidate(self._batch_index[j])
+
 
 class PrimerProblem(Problem):
     """Arm A: design P primer sequences against primergen's per-primer score."""
@@ -108,12 +133,15 @@ class PrimerProblem(Problem):
     def n_units(self) -> int:
         return self.design.num_primers()
 
-    def apply(self, move) -> bool:
+    def _seq_move_ok(self, move) -> bool:
         kind, p, seq = move
-        if kind != "seq" or seq is None or seq == self.design.sequence(p) \
-                or not self.rules.is_valid(seq):
+        return not (kind != "seq" or seq is None or seq == self.design.sequence(p)
+                    or not self.rules.is_valid(seq))
+
+    def apply(self, move) -> bool:
+        if not self._seq_move_ok(move):
             return False
-        self.design.set_sequence(p, seq)
+        self.design.set_sequence(move[1], move[2])
         return True
 
     def random_move(self, rng: random.Random):
@@ -168,19 +196,21 @@ class PairProblem(Problem):
     def _ok(self, f: int, r: int) -> bool:
         return f != r and self.design.sequence(f) != self.design.sequence(r)
 
+    def _seq_move_ok(self, move) -> bool:
+        if move[0] != "seq":
+            return False
+        _, p, seq = move
+        if not self.allow_seq or seq is None or seq == self.design.sequence(p) \
+                or not self.rules.is_valid(seq):
+            return False
+        return not self.design.seq_conflicts(p, seq)   # F and R must stay distinct
+
     def apply(self, move) -> bool:
         kind = move[0]
         if kind == "seq":
-            _, p, seq = move
-            if not self.allow_seq or seq is None or seq == self.design.sequence(p) \
-                    or not self.rules.is_valid(seq):
+            if not self._seq_move_ok(move):
                 return False
-            for k in range(self.n_units()):          # F and R must stay distinct
-                f, r = self.design.address(k)[:2]
-                if (f == p and self.design.sequence(r) == seq) or \
-                        (r == p and self.design.sequence(f) == seq):
-                    return False
-            self.design.set_sequence(p, seq)
+            self.design.set_sequence(move[1], move[2])
             return True
         if kind in ("point", "swap") and not self.allow_pointer:
             return False

@@ -25,8 +25,13 @@ Resume: if ckpt_<name>.json exists and the result does not, the search
 continues from the checkpoint (best state, elapsed time, improvement
 history; see primersim.design.search). Resubmitting the same job is
 enough. --fresh ignores the checkpoint; an existing result is never
-redone (the job exits). The checkpoint is also rewritten at least every
---heartbeat-s, which bounds the elapsed time a kill can lose.
+redone (the job exits). --finalize ends a stopped search (e.g. after scancel)
+at its checkpoint: evaluate the best set and write the result, no search.
+The checkpoint is also rewritten at least every --heartbeat-s, which bounds
+the elapsed time a kill can lose. SIGTERM (preemption, scancel, time limit)
+or SIGUSR1 (hpc/explore.sh asks Slurm for it 2 min before the limit) saves
+the checkpoint at once and exits with status 3 and no result, so nothing is
+lost; a requeue or resubmission resumes.
 
 --alg sa runs simulated annealing instead, for a fixed --cap-hours that is
 also the length of its cooling schedule (T falls geometrically from T0 to
@@ -53,7 +58,8 @@ import phase3_pilot as p1  # noqa: E402  (calibrate_tau, SLS_CONFIGS)
 
 from primersim.design import Conditions, SeqRules  # noqa: E402
 from primersim.design.run import run_job  # noqa: E402
-from primersim.design.search import load_checkpoint  # noqa: E402
+from primersim.design.search import (load_checkpoint, install_stop_signals,  # noqa: E402
+                                     SearchInterrupted)
 
 SLS_PARAMS = {"A": p1.SLS_CONFIGS[2],          # m 16, noise 0.02 (best A config in pilot 2)
               "B": p1.SLS_CONFIGS[3],          # m 16, noise 0.1 (B-SLS config used at large N)
@@ -62,6 +68,10 @@ SA_PARAMS = {"A": {"p0": 0.3, "final_ratio": 1e-4},       # pilot 2 (tuned)
              "B": {"p0": 0.3, "final_ratio": 1e-4},
              "Aprime": {"p0": 0.8, "final_ratio": 1e-4}}
 SOURCE_OF = {"Aprime": "A", "BfromAp": "Aprime"}
+# Exit status after a stop signal (preemption, scancel, time-limit warning):
+# the unfinished checkpoint is saved and no result is written. Nonzero, so
+# an afterok dependency (A' on A) does not start.
+EXIT_INTERRUPTED = 3
 
 
 def name_of(arm, N, seed, alg="sls"):
@@ -96,7 +106,16 @@ def main():
                     help="rewrite the checkpoint at least this often (bounds time lost on a kill)")
     ap.add_argument("--fresh", action="store_true",
                     help="start over even if a checkpoint exists")
+    ap.add_argument("--finalize", action="store_true",
+                    help="end the search at its checkpoint as it stands (e.g. after scancel): "
+                         "no further search, just evaluate and write the result (stop reason "
+                         "'stopped' unless the checkpoint is already final); runs anywhere")
     args = ap.parse_args()
+    install_stop_signals()      # SIGTERM / SIGUSR1: checkpoint and exit EXIT_INTERRUPTED
+    if args.finalize and args.fresh:
+        ap.error("--finalize and --fresh are incompatible")
+    if args.finalize and args.alg == "sa":
+        ap.error("--finalize is for SLS checkpoints (SA cannot resume)")
 
     out = os.path.abspath(args.out)
     os.makedirs(out, exist_ok=True)
@@ -112,8 +131,13 @@ def main():
     resume = None
     if args.alg == "sa" and os.path.exists(ckpt):
         print(f"{name}: SA cannot resume; ignoring {ckpt} and starting over", flush=True)
+    elif args.finalize and not os.path.exists(ckpt):
+        sys.exit(f"{name}: --finalize needs {ckpt}")
     elif os.path.exists(ckpt) and not args.fresh:
         resume = load_checkpoint(ckpt)
+        if args.finalize and not resume.get("final"):
+            resume["final"] = True
+            resume["stop_reason"] = "stopped"
         print(f"{name}: resuming from {ckpt} ({resume['t'] / 3600:.2f} h elapsed, "
               f"best_F {resume['best_F']:.4f}, {'final' if resume.get('final') else 'unfinished'})",
               flush=True)
@@ -158,7 +182,12 @@ def main():
     if resume is not None:
         job["resume"] = resume
     t = time.time()
-    res = run_job(job)
+    try:
+        res = run_job(job)
+    except SearchInterrupted as e:
+        print(f"{name}: interrupted by {e}; checkpoint saved; resubmit (or let Slurm "
+              f"requeue) to resume", flush=True)
+        sys.exit(EXIT_INTERRUPTED)
     res["wall_s"] = time.time() - t
     res["tau_calibration"] = tau
     res["job"]["arm_label"] = args.arm

@@ -464,6 +464,166 @@ namespace primersim{
         }
     }
 
+    // ---------------------------------------------------------- overlays
+
+    thread_local const Primeanneal::SlotOverlay *Primeanneal::tl_overlay = nullptr;
+
+    thal_args Primeanneal::cache_thal_args() const {
+        thal_args ta;
+        set_thal_default_args(&ta);
+        ta.mv = cache_mv; ta.dv = cache_dv; ta.dntp = cache_dntp;
+        ta.temp = 273.15 + cache_temp_c;
+        return ta;
+    }
+
+    void Primeanneal::prepare_overlay(SlotOverlay &ov, size_t p, const std::string &seq, bool full,
+                                      std::vector<OverlayTask> *tasks) const {
+        if (p >= primer_pool.size()) throw std::out_of_range("primer index out of range");
+        if (cache_mv < 0) throw std::runtime_error("cache not built");
+        const size_t M = 2 * primer_pool.size();
+        const size_t s0 = 2 * p, s1 = 2 * p + 1;
+        ov.p = p;
+        ov.full = full;
+        ov.seq = seq;
+        ov.rc.assign(seq.size(), 'N');
+        // reverse_comp is non-const but pure; do it by hand to stay const.
+        for (size_t k = 0; k < seq.size(); k++) {
+            const char c = seq[seq.size() - 1 - k];
+            ov.rc[k] = c == 'A' ? 'T' : c == 'T' ? 'A' : c == 'C' ? 'G' : c == 'G' ? 'C' : c;
+        }
+        for (int j = 0; j < 2; j++) {
+            ov.hp[j] = dh_ds_cache_entry{};
+            ov.tot[j].assign(M, dh_ds_cache_entry{});
+            ov.row3[j].assign(full ? M : 0, dh_ds_cache_entry{});
+            ov.col3[j].assign(full ? M : 0, dh_ds_cache_entry{});
+        }
+        // Same task set as update_primer (order is irrelevant: each writes
+        // its own entry).
+        if (!tasks) return;
+        for (unsigned char j = 0; j < 2; j++) {
+            const size_t s = j ? s1 : s0;
+            for (size_t b = 0; b < M; b++) {
+                if (!(s == s1 && b == s0)) tasks->push_back({0, j, b});
+                if (!full) continue;
+                tasks->push_back({1, j, b});
+                if (b != s0 && b != s1) tasks->push_back({2, j, b});
+            }
+        }
+    }
+
+    void Primeanneal::run_overlay_task(SlotOverlay &ov, const OverlayTask &t,
+                                       const thal_args &ta_any, const thal_args &ta_3p) {
+        const size_t s0 = 2 * ov.p;
+        const size_t s = s0 + t.j;
+        auto seq_of = [&](size_t x) -> unsigned char* {
+            if (x == s0)     return (unsigned char*)&ov.seq[0];
+            if (x == s0 + 1) return (unsigned char*)&ov.rc[0];
+            return (unsigned char*)((x % 2 == 0) ? primer_pool[x/2].seq : primer_pool[x/2].rc);
+        };
+        thal_results o;
+        dh_ds_cache_entry *out;
+        if (t.kind == 0) {          // total, canonical order (lo, hi) as update_primer
+            const size_t lo = std::min(s, t.b), hi = std::max(s, t.b);
+            thal(seq_of(lo), seq_of(hi), &ta_any, THL_FAST, &o);
+            out = &ov.tot[t.j][t.b];
+        } else if (t.kind == 1) {   // 3'(s, b)
+            thal(seq_of(s), seq_of(t.b), &ta_3p, THL_FAST, &o);
+            out = &ov.row3[t.j][t.b];
+        } else {                    // 3'(b, s)
+            thal(seq_of(t.b), seq_of(s), &ta_3p, THL_FAST, &o);
+            out = &ov.col3[t.j][t.b];
+        }
+        out->dh = (ThalReal)o.dh;
+        out->ds = (ThalReal)o.ds;
+    }
+
+    void Primeanneal::run_overlay_unit(SlotOverlay &ov, unsigned char j, size_t b,
+                                       const thal_args &ta_any, const thal_args &ta_3p) {
+        // Must match the task list in prepare_overlay.
+        const size_t s0 = 2 * ov.p, s1 = s0 + 1, s = j ? s1 : s0;
+        if (!(s == s1 && b == s0)) run_overlay_task(ov, {0, j, b}, ta_any, ta_3p);
+        if (!ov.full) return;
+        run_overlay_task(ov, {1, j, b}, ta_any, ta_3p);
+        if (b != s0 && b != s1) run_overlay_task(ov, {2, j, b}, ta_any, ta_3p);
+    }
+
+    void Primeanneal::overlay_hairpins(SlotOverlay &ov) {
+        if (!(ov.full && hairpin_cache.size() == 2 * primer_pool.size())) return;
+        const thal_args ta = cache_thal_args();
+        for (int j = 0; j < 2; j++) {
+            thal_results oh = calc_hairpin(j ? &ov.rc[0] : &ov.seq[0], ta);
+            ov.hp[j].dh = (ThalReal)oh.dh;
+            ov.hp[j].ds = (ThalReal)oh.ds;
+        }
+    }
+
+    void Primeanneal::install_overlay(const SlotOverlay &ov) {
+        const size_t p = ov.p, M = 2 * primer_pool.size();
+        const size_t s0 = 2 * p, s1 = 2 * p + 1;
+        delete[] primer_pool[p].seq;
+        delete[] primer_pool[p].rc;
+        primer_pool[p].seq = new char[ov.seq.size() + 1];
+        primer_pool[p].rc  = new char[ov.seq.size() + 1];
+        strcpy(primer_pool[p].seq, ov.seq.c_str());
+        reverse_comp(primer_pool[p].seq, primer_pool[p].rc);
+        for (int j = 0; j < 2; j++) {
+            const size_t s = j ? s1 : s0;
+            for (size_t b = 0; b < M; b++) {
+                if (!(s == s1 && b == s0)) {
+                    const size_t lo = std::min(s, b), hi = std::max(s, b);
+                    dimer_cache[lo * (2*M - lo - 1) / 2 + hi] = ov.tot[j][b];
+                }
+                if (!ov.full) continue;
+                dimer_3p_cache[s * M + b] = ov.row3[j][b];
+                if (b != s0 && b != s1) dimer_3p_cache[b * M + s] = ov.col3[j][b];
+            }
+        }
+        if (ov.full && hairpin_cache.size() == M) {
+            hairpin_cache[s0] = ov.hp[0];
+            hairpin_cache[s1] = ov.hp[1];
+        }
+    }
+
+    const dh_ds_cache_entry &Primeanneal::total_at(size_t a, size_t b) const {
+        const size_t M = 2 * primer_pool.size();
+        size_t lo = std::min(a, b), hi = std::max(a, b);
+        if (const SlotOverlay *ov = tl_overlay) {
+            const size_t s0 = 2 * ov->p;
+            if (lo == s0 || lo == s0 + 1) return ov->tot[lo - s0][hi];
+            if (hi == s0 || hi == s0 + 1) return ov->tot[hi - s0][lo];
+        }
+        return dimer_cache[lo * (2*M - lo - 1) / 2 + hi];
+    }
+
+    const dh_ds_cache_entry &Primeanneal::p3_at(size_t a, size_t b) const {
+        const size_t M = 2 * primer_pool.size();
+        if (const SlotOverlay *ov = tl_overlay) {
+            if (ov->full) {
+                const size_t s0 = 2 * ov->p;
+                if (a == s0 || a == s0 + 1) return ov->row3[a - s0][b];
+                if (b == s0 || b == s0 + 1) return ov->col3[b - s0][a];
+            }
+        }
+        return dimer_3p_cache[a * M + b];
+    }
+
+    const dh_ds_cache_entry &Primeanneal::hairpin_at(size_t s) const {
+        if (const SlotOverlay *ov = tl_overlay) {
+            const size_t s0 = 2 * ov->p;
+            if (ov->full && (s == s0 || s == s0 + 1)) return ov->hp[s - s0];
+        }
+        return hairpin_cache[s];
+    }
+
+    const char *Primeanneal::slot_seq(size_t s) const {
+        if (const SlotOverlay *ov = tl_overlay) {
+            const size_t s0 = 2 * ov->p;
+            if (s == s0) return ov->seq.c_str();
+            if (s == s0 + 1) return ov->rc.c_str();
+        }
+        return (s % 2 == 0) ? primer_pool[s/2].seq : primer_pool[s/2].rc;
+    }
+
     void Primeanneal::read_addresses(const char *filename, bool with_temp_c = false){
         // Free any previously-allocated address strings before clearing
         // the vector — otherwise repeated calls leak.
@@ -656,36 +816,32 @@ namespace primersim{
         // 3' end). The simulator's convention is "primer in seq1
         // / a_pair=addr, strand in seq2 / b_pair=i", so we never
         // swap here.
-        const size_t M_total = 2 * primer_pool.size();
         auto resolve = [&pairings_in](size_t pair_idx, int k, int *pi_out, int *kind_out) {
             const auto &pp = pairings_in[pair_idx];
             bool is_r = (k & 2) != 0;
             *pi_out   = is_r ? pp.r_idx : pp.f_idx;
             *kind_out = (k & 1) ^ (int)(is_r ? pp.r_rc : pp.f_rc);
         };
-        auto cached = [this, &resolve, M_total](size_t a_pair, int ka, size_t b_pair, int kb) -> const dh_ds_cache_entry& {
+        auto cached = [this, &resolve](size_t a_pair, int ka, size_t b_pair, int kb) -> const dh_ds_cache_entry& {
             int pi_a, pi_b, ka_kind, kb_kind;
             resolve(a_pair, ka, &pi_a, &ka_kind);
             resolve(b_pair, kb, &pi_b, &kb_kind);
             size_t a = (size_t)pi_a * 2 + ka_kind;
             size_t b = (size_t)pi_b * 2 + kb_kind;
-            if (a > b) std::swap(a, b);
-            return this->dimer_cache[a * (2*M_total - a - 1) / 2 + b];
+            return this->total_at(a, b);   // honors a candidate overlay
         };
-        auto cached_3p = [this, &resolve, M_total](size_t a_pair, int ka, size_t b_pair, int kb) -> const dh_ds_cache_entry& {
+        auto cached_3p = [this, &resolve](size_t a_pair, int ka, size_t b_pair, int kb) -> const dh_ds_cache_entry& {
             int pi_a, pi_b, ka_kind, kb_kind;
             resolve(a_pair, ka, &pi_a, &ka_kind);
             resolve(b_pair, kb, &pi_b, &kb_kind);
             size_t a = (size_t)pi_a * 2 + ka_kind;
             size_t b = (size_t)pi_b * 2 + kb_kind;
-            return this->dimer_3p_cache[a * M_total + b];
+            return this->p3_at(a, b);
         };
         auto resolved_seq = [this, &resolve](size_t pair_idx, int k) -> const char* {
             int primer_idx, kind;
             resolve(pair_idx, k, &primer_idx, &kind);
-            return kind == 0
-                ? this->primer_pool[primer_idx].seq
-                : this->primer_pool[primer_idx].rc;
+            return this->slot_seq(2 * (size_t)primer_idx + kind);
         };
 
         // Populate both total (any) and 3'-end-anchored (end1)
@@ -852,10 +1008,10 @@ namespace primersim{
             && cache_temp_c == 55.0;
         auto hairpin = [&](size_t idx, bool rc, ThalReal out[2]) {
             if (hp_cached) {
-                const auto &e = hairpin_cache[2 * idx + (rc ? 1 : 0)];
+                const auto &e = hairpin_at(2 * idx + (rc ? 1 : 0));
                 out[dh] = e.dh; out[ds] = e.ds;
             } else {
-                char *sq = rc ? primer_pool[idx].rc : primer_pool[idx].seq;
+                char *sq = const_cast<char*>(slot_seq(2 * idx + (rc ? 1 : 0)));
                 thal_results oh = calc_hairpin(sq, ta);
                 out[dh] = oh.dh; out[ds] = oh.ds;
             }

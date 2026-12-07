@@ -307,6 +307,37 @@ PYBIND11_MODULE(_core, m) {
                  py::gil_scoped_release nogil;
                  d.set_sequence(p, seq);
              }, py::arg("p"), py::arg("seq"))
+        .def("evaluate_candidates",
+             [](Design &d, const std::vector<std::pair<size_t, std::string>> &cands) {
+                 std::vector<std::vector<double>> qs;
+                 {
+                     py::gil_scoped_release nogil;
+                     qs = d.evaluate_candidates(cands);
+                 }
+                 py::list out;
+                 for (const auto &q : qs) {
+                     py::array_t<double> a(q.size());
+                     if (!q.empty()) std::copy(q.begin(), q.end(), a.mutable_data());
+                     out.append(a);
+                 }
+                 return out;
+             }, py::arg("candidates"),
+             "Score (primer, sequence) moves without applying them; one objective "
+             "vector per candidate (address log10 ratios, or primer scores)")
+        .def("batch_timing", [](const Design &d) {
+                 const auto &t = d.batch_timing();
+                 py::dict r;
+                 r["prep_wall"] = t[0]; r["prep_cpu"] = t[1];
+                 r["thal_wall"] = t[2]; r["thal_cpu"] = t[3];
+                 r["score_wall"] = t[4]; r["score_cpu"] = t[5];
+                 return r;
+             }, "Wall/CPU seconds of the last evaluate_candidates call by phase")
+        .def("seq_conflicts", &Design::seq_conflicts, py::arg("p"), py::arg("seq"),
+             "True if primer p taking seq would give some address equal F and R sequences")
+        .def("apply_candidate", [](Design &d, size_t c) {
+                 py::gil_scoped_release nogil;
+                 d.apply_candidate(c);
+             }, py::arg("c"))
         .def("set_addresses", [](Design &d, const std::vector<AddrTuple> &addrs) {
                  auto pr = to_pairings(addrs);
                  py::gil_scoped_release nogil;
