@@ -41,8 +41,9 @@ from __future__ import annotations
 import json
 import random
 import sys
+import time
 from dataclasses import asdict
-from typing import Dict, List, Sequence
+from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 
@@ -59,10 +60,12 @@ def initial_sequences(N: int, seed: int, rules: SeqRules) -> List[str]:
 
 
 def evaluate(sequences: Sequence[str], addresses: Sequence[Sequence[int]],
-             cond: Conditions, threads: int = 1) -> Dict:
+             cond: Conditions, threads: int = 1, thal_cache: Optional[str] = None) -> Dict:
     """Reference evaluation of a set: simulate_all at the given conditions,
-    plus arm A's own metric over the primers the addresses use."""
-    sim = Simulator(list(sequences), mv=cond.mv, dv=cond.dv, dntp=cond.dntp, num_cpu=threads)
+    plus arm A's own metric over the primers the addresses use. thal_cache:
+    a thal-cache file to fill both thal caches from (read only)."""
+    sim = Simulator(list(sequences), mv=cond.mv, dv=cond.dv, dntp=cond.dntp, num_cpu=threads,
+                    thal_cache=thal_cache)
     sim.set_addresses([(int(f), int(r)) for f, r in addresses])
     sim.set_address_conc(cond.address_conc)
     sim.set_primer_conc(cond.primer_conc)
@@ -71,7 +74,8 @@ def evaluate(sequences: Sequence[str], addresses: Sequence[Sequence[int]],
     used = sorted({int(x) for a in addresses for x in a})
     distinct = sorted({sequences[i] for i in used})
     d = _core.Design(distinct, cond.mv, cond.dv, cond.dntp, cond.profile(), cond.address_conc,
-                     cond.primer_conc, cond.primer_conc, threads, 0)
+                     cond.primer_conc, cond.primer_conc, threads, 0,
+                     *([thal_cache] if thal_cache else []))
     lr = np.log10(ratios)
     return {
         "worst_log10_ratio": float(lr.min()),
@@ -105,20 +109,23 @@ def build_problem(job: Dict, cond: Conditions, rules: SeqRules, state=None):
     (default: initial_state). Returns (problem, rule addresses or None)."""
     arm = job["arm"]
     threads = int(job.get("threads", 1))
+    cache = job.get("thal_cache")
     seqs, addrs = state if state is not None else initial_state(job, rules)
     if arm == "A":
         return PrimerProblem(seqs, cond, rules, score_kind=int(job.get("score_kind", 0)),
-                             threads=threads), addrs
+                             threads=threads, thal_cache=cache), addrs
     if arm == "Aprime":
         return PairProblem(seqs, addrs,
                            cond, rules, allow_seq=False, threads=threads,
-                           max_pointer_moves=job.get("max_pointer_moves")), None
+                           max_pointer_moves=job.get("max_pointer_moves"),
+                           thal_cache=cache), None
     if arm == "B":
         return PairProblem(seqs, addrs,
                            cond, rules, allow_seq=True,
                            p_seq=float(job.get("params", {}).get("p_seq", 0.5)),
                            threads=threads,
-                           allow_pointer=bool(job.get("pointer_moves", False))), None
+                           allow_pointer=bool(job.get("pointer_moves", False)),
+                           thal_cache=cache), None
     raise ValueError(f"unknown arm {arm!r}")
 
 
@@ -150,19 +157,41 @@ def run_job(job: Dict) -> Dict:
             state = (best["sequences"], [tuple(a) for a in best.get("addresses", addrs0)])
             track["resume"] = ck
             rng_key += f":resume{len(ck.get('resumes', [])) + 1}"
+        t_build = time.time()
         problem, rule_addrs = build_problem(job, cond, rules, state)
+        cache = job.get("thal_cache")
+        if cache:
+            loaded, repaired = problem.thal_cache_info()
+            how = (f"loaded from {cache}, {repaired} primers recomputed" if loaded
+                   else "full thal sweep")
+            print(f"setup {time.time() - t_build:.0f}s ({how})", flush=True)
+            if not loaded or repaired:
+                t_save = time.time()
+                problem.save_thal_cache(cache)
+                print(f"thal cache saved to {cache} ({time.time() - t_save:.0f}s)", flush=True)
+            if job.get("cache_only"):   # e.g. a many-core job ahead of a few-core search
+                return {"cache_only": True, "thal_cache": cache}
+            if track:
+                track["thal_cache_path"] = cache
         rng = random.Random(rng_key)
         if job["alg"] in ("primergen", "unitdescent"):  # same algorithm; "unitdescent" names it outside arm A
             res = run_descent(problem, tau, budget, rng, accept="unit", track=track, **params)
         else:
             res = ALGORITHMS[job["alg"]](problem, tau, budget, rng, track=track, **params)
+        del problem   # free its caches (GBs at large N) before evaluate builds two more
     if rule_addrs is not None:
         res["best"]["addresses"] = [list(a) for a in rule_addrs]
     if job.get("evaluate", True):
         threads = int(job.get("threads", 1))
-        res["evaluation"] = evaluate(res["best"]["sequences"], res["best"]["addresses"], cond, threads)
+        cache = job.get("thal_cache")
+        t_eval = time.time()
+        res["evaluation"] = evaluate(res["best"]["sequences"], res["best"]["addresses"], cond,
+                                     threads, thal_cache=cache)
+        if cache:
+            print(f"evaluation {time.time() - t_eval:.0f}s", flush=True)
         if job.get("evaluate_initial", False):
-            res["initial_evaluation"] = evaluate(initial["sequences"], initial["addresses"], cond, threads)
+            res["initial_evaluation"] = evaluate(initial["sequences"], initial["addresses"], cond,
+                                                 threads, thal_cache=cache)
     res["job"] = {k: v for k, v in job.items() if k not in ("source", "resume")}
     res["job"]["track"] = {k: v for k, v in track.items() if k != "resume"}
     res["job"]["conditions"] = asdict(cond)

@@ -172,6 +172,11 @@ class Simulator:
         via :meth:`set_cations` rebuilds the (expensive) cache.
     num_cpu : int
         Default worker-thread count for :meth:`simulate_all`.
+    thal_cache : str, optional
+        A file written by :meth:`save_thal_cache` (or ``Design.save_thal_cache``)
+        at the same cations. The dH/dS cache is filled from it instead of the
+        full pairwise thal sweep; primers it lacks are recomputed. A missing
+        or unusable file falls back to the sweep (see :attr:`thal_cache_info`).
     """
 
     def __init__(self, primers_file: Union[str, Sequence[str]], mv: float, dv: float, dntp: float,
@@ -179,13 +184,15 @@ class Simulator:
                  p_extend_model: Optional[str] = None,
                  p_extend_exponent: float = 1.0,
                  p_extend_threshold: float = 10.0,
-                 p_extend_floor: float = 0.0):
+                 p_extend_floor: float = 0.0,
+                 thal_cache: Optional[str] = None):
+        tc = [str(thal_cache)] if thal_cache else []   # (older builds lack the argument)
         if isinstance(primers_file, (str, bytes)) or hasattr(primers_file, "__fspath__"):
             self._engine = _core.Engine(str(primers_file), float(mv), float(dv),
-                                        float(dntp), int(num_cpu))
+                                        float(dntp), int(num_cpu), *tc)
         else:
             self._engine = _core.Engine([str(x) for x in primers_file], float(mv),
-                                        float(dv), float(dntp), int(num_cpu))
+                                        float(dv), float(dntp), int(num_cpu), *tc)
         self._num_cpu = int(num_cpu)
         self._mv, self._dv, self._dntp = float(mv), float(dv), float(dntp)
         if dh_3p_offset:
@@ -441,6 +448,18 @@ class Simulator:
             raise ValueError(
                 "address extension probabilities must be finite and in [0, 1]")
         self._engine.set_address_p_extend(values)
+
+    # ---- thal-cache files ------------------------------------------------
+
+    def save_thal_cache(self, path: str) -> None:
+        """Write the dH/dS cache (with the primer sequences and cations) to
+        ``path`` (atomically, via ``path.tmp``), for ``thal_cache=`` later."""
+        self._engine.save_thal_cache(str(path))
+
+    @property
+    def thal_cache_info(self) -> Tuple[bool, int]:
+        """(loaded from ``thal_cache``, primers recomputed while loading)."""
+        return bool(self._engine.cache_loaded()), int(self._engine.cache_repaired())
 
     # ---- manual thermodynamic-cache control ----------------------------
     #

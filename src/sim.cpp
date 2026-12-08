@@ -12,6 +12,12 @@
 #include <mutex>
 #include <string>
 #include <sys/stat.h>
+#include <sys/mman.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <cerrno>
+#include <stdexcept>
+#include <unordered_map>
 
 #include "thal.h"
 #include "eq.hpp"
@@ -462,6 +468,195 @@ namespace primersim{
                 hairpin_cache[s].ds = (ThalReal)oh.ds;
             }
         }
+    }
+
+    // ------------------------------------------------- thal-cache files
+
+    namespace {
+        // File layout: header, the pool's sequences ('\n'-terminated, zero-
+        // padded to a multiple of 8 bytes), then the hairpin (M), total
+        // (M(M+1)/2, triangular) and 3' (M*M) caches as raw entries,
+        // M = 2 * num_primers. Native byte order; the header records the
+        // entry width so a float build refuses a double file.
+        const char THAL_CACHE_MAGIC[8] = {'P', 'A', 'T', 'H', 'A', 'L', 'C', '1'};
+        struct ThalCacheHeader {
+            char magic[8];
+            uint32_t version;
+            uint32_t entry_size;    // sizeof(dh_ds_cache_entry)
+            uint64_t num_primers;
+            uint64_t seq_bytes;     // sequence block incl. padding
+            double mv, dv, dntp, temp_c;
+            uint32_t p3_valid;
+            uint32_t reserved;
+        };
+        static_assert(sizeof(ThalCacheHeader) % 8 == 0, "header must keep entries aligned");
+    }
+
+    void Primeanneal::save_thal_cache(const std::string &path, bool p3_valid) const {
+        if (cache_mv < 0) throw std::runtime_error("cache not built");
+        const size_t P = primer_pool.size(), M = 2 * P;
+        if (hairpin_cache.size() != M || dimer_cache.size() != M * (M + 1) / 2
+                || dimer_3p_cache.size() != M * M)
+            throw std::runtime_error("cache sizes do not match the primer pool");
+        std::string seqs;
+        for (const auto &ps : primer_pool) { seqs += ps.seq; seqs += '\n'; }
+        seqs.resize((seqs.size() + 7) / 8 * 8, '\0');
+        ThalCacheHeader h{};
+        memcpy(h.magic, THAL_CACHE_MAGIC, sizeof h.magic);
+        h.version = 1;
+        h.entry_size = sizeof(dh_ds_cache_entry);
+        h.num_primers = P;
+        h.seq_bytes = seqs.size();
+        h.mv = cache_mv; h.dv = cache_dv; h.dntp = cache_dntp; h.temp_c = cache_temp_c;
+        h.p3_valid = p3_valid ? 1 : 0;
+
+        const std::string tmp = path + ".tmp";
+        FILE *f = fopen(tmp.c_str(), "wb");
+        if (!f) throw std::runtime_error("cannot write " + tmp + ": " + strerror(errno));
+        auto fail = [&](const char *what) {
+            std::string msg = std::string(what) + " " + tmp + ": " + strerror(errno);
+            fclose(f);
+            remove(tmp.c_str());
+            throw std::runtime_error(msg);
+        };
+        auto put = [&](const void *p, size_t n) {
+            if (n && fwrite(p, 1, n, f) != n) fail("cannot write");
+        };
+        const size_t E = sizeof(dh_ds_cache_entry);
+        put(&h, sizeof h);
+        put(seqs.data(), seqs.size());
+        put(hairpin_cache.data(), hairpin_cache.size() * E);
+        put(dimer_cache.data(), dimer_cache.size() * E);
+        put(dimer_3p_cache.data(), dimer_3p_cache.size() * E);
+        if (fflush(f) != 0 || fsync(fileno(f)) != 0) fail("cannot flush");
+        if (fclose(f) != 0) {
+            remove(tmp.c_str());
+            throw std::runtime_error("cannot close " + tmp + ": " + strerror(errno));
+        }
+        if (rename(tmp.c_str(), path.c_str()) != 0) {
+            remove(tmp.c_str());
+            throw std::runtime_error("cannot rename " + tmp + " to " + path + ": " + strerror(errno));
+        }
+    }
+
+    long Primeanneal::load_thal_cache(const std::string &path, double mv_conc, double dv_conc,
+                                      double dntp_conc, double temp_c, unsigned int threads,
+                                      bool allow_p3_stale, bool *p3_valid) {
+        int fd = open(path.c_str(), O_RDONLY);
+        if (fd < 0) return -1;
+        struct stat st;
+        if (fstat(fd, &st) != 0 || (size_t)st.st_size < sizeof(ThalCacheHeader)) {
+            close(fd);
+            return -1;
+        }
+        const size_t fsize = (size_t)st.st_size;
+        void *base = mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+        close(fd);
+        if (base == MAP_FAILED) return -1;
+        struct Unmap {
+            void *p; size_t n;
+            void release() { if (p) munmap(p, n); p = nullptr; }
+            ~Unmap() { release(); }
+        } unmap{base, fsize};
+        const char *b = static_cast<const char *>(base);
+
+        ThalCacheHeader h;
+        memcpy(&h, b, sizeof h);
+        const size_t E = sizeof(dh_ds_cache_entry);
+        if (memcmp(h.magic, THAL_CACHE_MAGIC, sizeof h.magic) != 0 || h.version != 1
+                || h.entry_size != E || h.seq_bytes % 8 != 0)
+            return -1;
+        if (h.mv != mv_conc || h.dv != dv_conc || h.dntp != dntp_conc || h.temp_c != temp_c)
+            return -1;
+        if (!h.p3_valid && !allow_p3_stale) return -1;
+        const size_t FP = h.num_primers, FM = 2 * FP;
+        if (FP == 0 || sizeof h + h.seq_bytes + (FM + FM * (FM + 1) / 2 + FM * FM) * E != fsize)
+            return -1;
+
+        // The file's sequences -> first index with that sequence.
+        std::unordered_map<std::string, size_t> file_idx;
+        file_idx.reserve(2 * FP);
+        {
+            const char *s = b + sizeof h, *end = s + h.seq_bytes;
+            size_t k = 0;
+            while (k < FP) {
+                const char *nl = static_cast<const char *>(memchr(s, '\n', end - s));
+                if (!nl) return -1;
+                file_idx.emplace(std::string(s, nl), k++);
+                s = nl + 1;
+            }
+        }
+
+        const size_t P = primer_pool.size(), M = 2 * P;
+        if (P == 0) return -1;
+        std::vector<long> map(P);
+        size_t missing = 0;
+        bool identity = (P == FP);
+        for (size_t i = 0; i < P; i++) {
+            auto it = file_idx.find(primer_pool[i].seq);
+            if (it == file_idx.end()) {
+                map[i] = -1;
+                missing++;
+                identity = false;
+            } else {
+                map[i] = (long)it->second;
+                if (it->second != i) identity = false;
+            }
+        }
+        if (2 * missing >= P) return -1;
+
+        const dh_ds_cache_entry *f_hp = reinterpret_cast<const dh_ds_cache_entry *>(
+            b + sizeof h + h.seq_bytes);
+        const dh_ds_cache_entry *f_tot = f_hp + FM;
+        const dh_ds_cache_entry *f_3p = f_tot + FM * (FM + 1) / 2;
+        hairpin_cache.assign(M, {0, 0});
+        dimer_cache.assign(M * (M + 1) / 2, {0, 0});
+        dimer_3p_cache.assign(M * M, {0, 0});
+        if (identity) {
+            memcpy(hairpin_cache.data(), f_hp, M * E);
+            memcpy(dimer_cache.data(), f_tot, dimer_cache.size() * E);
+            memcpy(dimer_3p_cache.data(), f_3p, dimer_3p_cache.size() * E);
+        } else {
+            // Slot s of the pool -> slot in the file (-1: recomputed below).
+            std::vector<long> fs(M);
+            for (size_t s = 0; s < M; s++)
+                fs[s] = map[s / 2] < 0 ? -1 : 2 * map[s / 2] + (long)(s % 2);
+            const unsigned int nthreads = threads > 0 ? threads : 1;
+            auto work = [&](unsigned int t) {
+                for (size_t a = t; a < M; a += nthreads) {
+                    if (fs[a] < 0) continue;
+                    const size_t fa = (size_t)fs[a];
+                    hairpin_cache[a] = f_hp[fa];
+                    const size_t row_any = a * (2 * M - a - 1) / 2;
+                    for (size_t bb = 0; bb < M; bb++) {
+                        if (fs[bb] < 0) continue;
+                        const size_t fb = (size_t)fs[bb];
+                        dimer_3p_cache[a * M + bb] = f_3p[fa * FM + fb];
+                        if (bb >= a) {
+                            const size_t lo = std::min(fa, fb), hi = std::max(fa, fb);
+                            dimer_cache[row_any + bb] = f_tot[lo * (2 * FM - lo - 1) / 2 + hi];
+                        }
+                    }
+                }
+            };
+            if (nthreads == 1) {
+                work(0);
+            } else {
+                std::vector<std::thread> pool;
+                for (unsigned int t = 0; t < nthreads; t++) pool.emplace_back(work, t);
+                for (auto &th : pool) th.join();
+            }
+        }
+        cache_mv = mv_conc; cache_dv = dv_conc; cache_dntp = dntp_conc; cache_temp_c = temp_c;
+        if (p3_valid) *p3_valid = h.p3_valid != 0;
+        const bool full = h.p3_valid != 0;
+        unmap.release();
+        for (size_t i = 0; i < P; i++)
+            if (map[i] < 0) {
+                const std::string seq(primer_pool[i].seq);   // update_primer frees the old copy
+                update_primer(i, seq, threads, full);
+            }
+        return (long)missing;
     }
 
     // ---------------------------------------------------------- overlays

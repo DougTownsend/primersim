@@ -436,6 +436,152 @@ def test_plateau_stop_is_sticky():
         assert r["stop_reason"] == "plateau" and r["elapsed_s"] < 3.0
 
 
+def test_thal_cache_file():
+    """A thal-cache file reproduces the thal sweep exactly: same pool, a
+    reordered subset, and a pool with a few new primers (recomputed); it is
+    refused at other cations, when most primers are new, and (for a file
+    whose 3' cache is stale) wherever the 3' cache is needed."""
+    import tempfile
+    rng = random.Random(7)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "thal.bin")
+        d0 = make_design(SEQS, -1)
+        d0.save_thal_cache(path)
+        assert not os.path.exists(path + ".tmp")
+
+        def load(seqs, score_kind=-1, mv=MV, f=path):
+            return _core.Design(seqs, mv, DV, DNTP, [TA] * CYCLES, CONC, PRIMER, PRIMER, 3,
+                                score_kind, f)
+
+        d1 = load(SEQS)
+        assert d1.cache_loaded() and d1.cache_repaired() == 0
+        assert cache_snapshot(d1) == cache_snapshot(d0)
+        d0.set_addresses(ADDRS); d1.set_addresses(ADDRS)
+        assert np.array_equal(np.asarray(d1.weights()), np.asarray(d0.weights()))
+
+        # Same order with a few new primers (a resume): bit-identical.
+        same_order = list(SEQS)
+        for p in (3, 15):
+            same_order[p] = mutate(same_order[p], rng)
+        d = load(same_order)
+        assert d.cache_loaded() and d.cache_repaired() == 2
+        assert cache_snapshot(d) == cache_snapshot(make_design(same_order, -1))
+        # Reordered pools: thal_any is symmetric only up to rounding, so a
+        # pair whose argument order flips may differ in the last bit.
+        changed = list(reversed(SEQS))
+        for p in (1, 8, 20):
+            changed[p] = mutate(changed[p], rng)
+        subset = [SEQS[i] for i in (9, 2, 17, 4, 11, 0)]
+        for seqs, repaired in ((changed, 3), (subset, 0)):
+            d = load(seqs)
+            assert d.cache_loaded() and d.cache_repaired() == repaired, (d.cache_repaired(), repaired)
+            (tot, p3, hp), (tot0, p30, hp0) = cache_snapshot(d), cache_snapshot(make_design(seqs, -1))
+            assert p3 == p30 and hp == hp0
+            assert all(relerr(x, y) < 1e-12 for e, e0 in zip(tot, tot0) for x, y in zip(e, e0)
+                       if math.isfinite(y))
+            assert all((x == y) for e, e0 in zip(tot, tot0) for x, y in zip(e, e0)
+                       if not math.isfinite(y))
+
+        assert not load([mutate(x, rng) for x in SEQS]).cache_loaded()   # mostly new
+        assert not load(SEQS, mv=MV + 1).cache_loaded()                  # other cations
+        assert not load(SEQS, f=os.path.join(tmp, "missing.bin")).cache_loaded()
+
+        # Arm A's score-only state: 3' cache stale after set_sequence.
+        a = make_design(SEQS, 0)
+        a.set_sequence(5, mutate(SEQS[5], rng))
+        with_pending = True
+        try:
+            a.save_thal_cache(os.path.join(tmp, "x.bin"))
+        except RuntimeError:
+            with_pending = False
+        assert not with_pending, "save must refuse uncommitted changes"
+        a.commit()
+        stale = os.path.join(tmp, "stale.bin")
+        a.save_thal_cache(stale)
+        a_seqs = [a.sequence(p) for p in range(a.num_primers())]
+        assert not load(a_seqs, -1, f=stale).cache_loaded()
+        d = load(a_seqs, 0, f=stale)
+        assert d.cache_loaded() and d.cache_repaired() == 0
+        assert cache_snapshot(d)[0] == cache_snapshot(make_design(a_seqs, 0))[0]
+        assert np.array_equal(np.asarray(d.primer_scores()), np.asarray(make_design(a_seqs, 0).primer_scores()))
+        assert not Simulator(a_seqs, mv=MV, dv=DV, dntp=DNTP, num_cpu=2,
+                             thal_cache=stale).thal_cache_info[0]
+
+        # Simulator: loads the Design's file; simulate_all unchanged.
+        def ratios(sim):
+            sim.set_addresses([(f, r) for f, r, _, _ in ADDRS])
+            sim.set_address_conc(CONC); sim.set_primer_conc(PRIMER); sim.set_temperature(TA)
+            return sim.simulate_all(cycles=CYCLES, threads=2).ratios
+        sim = Simulator(same_order, mv=MV, dv=DV, dntp=DNTP, num_cpu=2, thal_cache=path)
+        assert sim.thal_cache_info == (True, 2)
+        assert ratios(sim) == ratios(Simulator(same_order, mv=MV, dv=DV, dntp=DNTP, num_cpu=2))
+        sim = Simulator(changed, mv=MV, dv=DV, dntp=DNTP, num_cpu=2, thal_cache=path)
+        assert sim.thal_cache_info == (True, 3)
+        r, r0 = ratios(sim), ratios(Simulator(changed, mv=MV, dv=DV, dntp=DNTP, num_cpu=2))
+        assert max(relerr(x, y) for x, y in zip(r, r0)) < 1e-9
+        print(f"  file {os.path.getsize(path)} bytes for {len(SEQS)} primers")
+
+
+def test_run_job_thal_cache():
+    """run_job writes the thal cache after setup and as sequences change,
+    a resume loads it, and the evaluation it feeds is unchanged."""
+    import contextlib, io, tempfile
+    from primersim.design.run import run_job, evaluate
+    from primersim.design.problems import Conditions
+    from primersim.design.search import load_checkpoint
+    rules = {"length": 16, "gc_min": 6, "gc_max": 10}
+    with tempfile.TemporaryDirectory() as tmp:
+        ckpt, cache = os.path.join(tmp, "ckpt.json"), os.path.join(tmp, "thal.bin")
+        job = dict(arm="B", variant=None, alg="sls", N=6, seed=3, budget_s=2.0, tau=0.15,
+                   params={"m": 4, "noise": 0.1, "w": 0.2}, rules=rules, threads=2,
+                   label="cache-B", thal_cache=cache,
+                   track={"checkpoint_path": ckpt, "checkpoint_min_interval_s": 0.0,
+                          "checkpoint_max_interval_s": 0.5, "thal_cache_interval_s": 0.0})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            first = run_job(job)
+        log = out.getvalue()
+        assert "full thal sweep" in log and "thal cache saved" in log, log
+        assert os.path.exists(cache) and not os.path.exists(cache + ".tmp")
+        def same_eval(e, ref):   # the primer-score Design is a reordered subset: rounding
+            assert e["log10_ratios"] == ref["log10_ratios"]
+            assert relerr(e["worst_primer_score"], ref["worst_primer_score"]) < 1e-12
+            assert {k: v for k, v in e.items() if k != "worst_primer_score"} == \
+                {k: v for k, v in ref.items() if k != "worst_primer_score"}
+        same_eval(first["evaluation"], evaluate(first["best"]["sequences"],
+                                                first["best"]["addresses"], Conditions(), 2))
+        # A' (sequences fixed) from that result: its resume loads the file
+        # with nothing to recompute. (B's resume starts from its best state,
+        # which may differ from the saved current state in many primers.)
+        ckpt2, cache2 = os.path.join(tmp, "ckpt_ap.json"), os.path.join(tmp, "thal_ap.bin")
+        apj = dict(job, arm="Aprime", variant="unique", tau=0.15, source=first, label="cache-Ap",
+                   params={"m": 4, "noise": 0.1, "w": 0.2}, thal_cache=cache2,
+                   track=dict(job["track"], checkpoint_path=ckpt2))
+        with contextlib.redirect_stdout(io.StringIO()):
+            ap = run_job(apj)
+        ck = load_checkpoint(ckpt2)
+        ck["final"], ck["stop_reason"] = False, None
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            again = run_job(dict(apj, budget_s=3.0, resume=ck))
+        assert f"loaded from {cache2}, 0 primers recomputed" in out.getvalue(), out.getvalue()
+        assert again["best"]["sequences"] == ap["best"]["sequences"] == first["best"]["sequences"]
+        same_eval(again["evaluation"], evaluate(again["best"]["sequences"],
+                                                again["best"]["addresses"], Conditions(), 2))
+        # cache_only: build and save, no search; the search after it loads the file.
+        cache3 = os.path.join(tmp, "thal_ap3.bin")
+        apj3 = dict(apj, thal_cache=cache3, cache_only=True,
+                    track=dict(job["track"], checkpoint_path=os.path.join(tmp, "ckpt_ap3.json")))
+        with contextlib.redirect_stdout(io.StringIO()):
+            r = run_job(apj3)
+        assert r == {"cache_only": True, "thal_cache": cache3} and os.path.exists(cache3)
+        assert not os.path.exists(apj3["track"]["checkpoint_path"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            run_job(dict(apj3, cache_only=False))
+        assert f"loaded from {cache3}, 0 primers recomputed" in out.getvalue(), out.getvalue()
+
+
 def main():
     failures = 0
     for name in ("test_cache_incremental_matches_fresh", "test_rollback_exact",
@@ -445,7 +591,8 @@ def main():
                  "test_pair_weights_match_predict_ratio", "test_primer_scores",
                  "test_homopolymer_limit", "test_resume_from_checkpoint",
                  "test_stop_signal_saves_and_resumes",
-                 "test_plateau_stop_is_sticky"):
+                 "test_plateau_stop_is_sticky", "test_thal_cache_file",
+                 "test_run_job_thal_cache"):
         print(f"[{name}]")
         try:
             globals()[name]()

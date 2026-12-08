@@ -36,10 +36,14 @@ namespace primersim {
         public:
             // score_kind: -1 = no primer-score objective, 0 = total (thal_any)
             // K, 1 = 3'-anchored K (K3p(x,y) + K3p(y,x); with dh_3p_offset).
+            // thal_cache: optional file (Primeanneal::save_thal_cache) to fill
+            // the thal caches from instead of the full sweep; primers not in
+            // it are recomputed. Missing/unusable file -> full sweep.
             Design(const std::vector<std::string> &seqs, double mv, double dv,
                    double dntp, const std::vector<double> &temp_profile,
                    double address_conc, double primer_f, double primer_r,
-                   unsigned int threads, int score_kind);
+                   unsigned int threads, int score_kind,
+                   const std::string &thal_cache = "");
             ~Design();
             Design(const Design &) = delete;
             Design &operator=(const Design &) = delete;
@@ -84,6 +88,13 @@ namespace primersim {
             // Primer-score objective (empty if score_kind == -1).
             const std::vector<double> &primer_scores() const { return scores_; }
 
+            // Write the thal caches of the current (committed) state.
+            void save_thal_cache(const std::string &path) const;
+            // How the constructor filled the caches: loaded from thal_cache
+            // (with cache_repaired() primers recomputed) or a full sweep.
+            bool cache_loaded() const { return cache_loaded_; }
+            long cache_repaired() const { return cache_repaired_; }
+
             void commit() { undo_.clear(); }
             void rollback();
             size_t pending() const { return undo_.size(); }
@@ -96,6 +107,8 @@ namespace primersim {
             unsigned int threads_;
             int score_kind_;
             bool p3_stale_ = false;  // score-only mode skipped 3'/hairpin updates
+            bool cache_loaded_ = false;
+            long cache_repaired_ = 0;
             double score_temp_c_;
 
             // pair objective

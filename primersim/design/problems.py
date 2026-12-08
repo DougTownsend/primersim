@@ -90,6 +90,15 @@ class Problem:
     def sequences(self) -> List[str]:
         return [self.design.sequence(p) for p in range(self.design.num_primers())]
 
+    # Thal-cache file: save_thal_cache writes the caches of the current
+    # committed state; thal_cache_info() says how the constructor filled
+    # them: (loaded from the file, primers recomputed while loading).
+    def save_thal_cache(self, path: str) -> None:
+        self.design.save_thal_cache(str(path))
+
+    def thal_cache_info(self) -> Tuple[bool, int]:
+        return bool(self.design.cache_loaded()), int(self.design.cache_repaired())
+
     # Parallel candidate evaluation (sequence moves only). evaluate_seq_batch
     # returns, per move, the q() the move would produce, or None where
     # apply() would refuse it; nothing is applied. apply_batch(j) then
@@ -120,12 +129,12 @@ class PrimerProblem(Problem):
     """Arm A: design P primer sequences against primergen's per-primer score."""
 
     def __init__(self, seqs: Sequence[str], cond: Conditions, rules: SeqRules,
-                 score_kind: int = 0, threads: int = 1):
+                 score_kind: int = 0, threads: int = 1, thal_cache: Optional[str] = None):
         self.rules, self.cond = rules, cond
         self.design = _core.Design(list(seqs), cond.mv, cond.dv, cond.dntp,
                                    cond.profile(), cond.address_conc,
                                    cond.primer_conc, cond.primer_conc,
-                                   threads, score_kind)
+                                   threads, score_kind, *([thal_cache] if thal_cache else []))
 
     def q(self) -> np.ndarray:
         return np.asarray(self.design.primer_scores())
@@ -167,7 +176,7 @@ class PairProblem(Problem):
     def __init__(self, seqs: Sequence[str], addresses: Sequence[Address],
                  cond: Conditions, rules: SeqRules, allow_seq: bool,
                  p_seq: float = 0.5, threads: int = 1, allow_pointer: bool = True,
-                 max_pointer_moves: Optional[int] = None):
+                 max_pointer_moves: Optional[int] = None, thal_cache: Optional[str] = None):
         if not (allow_seq or allow_pointer):
             raise ValueError("PairProblem needs sequence moves, pointer moves, or both")
         self.rules, self.cond = rules, cond
@@ -178,7 +187,8 @@ class PairProblem(Problem):
         self.max_pointer_moves = max_pointer_moves
         self.design = _core.Design(list(seqs), cond.mv, cond.dv, cond.dntp,
                                    cond.profile(), cond.address_conc,
-                                   cond.primer_conc, cond.primer_conc, threads, -1)
+                                   cond.primer_conc, cond.primer_conc, threads, -1,
+                                   *([thal_cache] if thal_cache else []))
         for f, r in addresses:
             if f == r:
                 raise ValueError("an address may not use the same primer as F and R")

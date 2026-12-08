@@ -8,6 +8,7 @@
 #        B from random primers. B is sequence-only (no re-pointing/swaps).
 #        (B from A' was dropped on 2026-12-04; --one BfromAp still works.)
 # Threads per A/B search: 4 (N <= 50), 8 (100), 16 (200-3200).
+# N=6400 (8 Dec): run with -p compute_partners --qos=scavenger -c 192 --requeue.
 # N=3200: 4-day jobs (QOS normal) that time out and resume; queue resumes
 # with --one ... --dependency=afterany:<id>.
 # A' samples at most 800 re-pairing candidates per step (all of them at N <= 100).
@@ -36,11 +37,11 @@ OUT=/share/tuck/dktownse/prime-anneal/results/explore$MER
 mkdir -p logs "$OUT"
 COMMON=("${RULES[@]}" --seed 0 --out "$OUT")
 CONS=(); [ -n "${CONSTRAINT:-}" ] && CONS=(--constraint="$CONSTRAINT")
-declare -A CAP=([25]=3 [50]=6 [100]=12 [200]=24 [400]=72 [800]=88 [1600]=216 [3200]=432)       # hours
-declare -A LIMIT=([25]=03:30:00 [50]=07:00:00 [100]=14:00:00 [200]=1-03:00:00 [400]=3-12:00:00 [800]=4-00:00:00 [1600]=10-00:00:00 [3200]=4-00:00:00)
-declare -A MEM=([25]=1G [50]=1G [100]=2G [200]=2G [400]=4G [800]=2G [1600]=6G [3200]=20G)
-declare -A CPUS=([25]=4 [50]=4 [100]=8 [200]=16 [400]=16 [800]=16 [1600]=16 [3200]=16)
-declare -A QOS=([25]=normal [50]=normal [100]=normal [200]=normal [400]=normal [800]=normal [1600]=long [3200]=normal)
+declare -A CAP=([25]=3 [50]=6 [100]=12 [200]=24 [400]=72 [800]=88 [1600]=216 [3200]=432 [6400]=864)       # hours
+declare -A LIMIT=([25]=03:30:00 [50]=07:00:00 [100]=14:00:00 [200]=1-03:00:00 [400]=3-12:00:00 [800]=4-00:00:00 [1600]=10-00:00:00 [3200]=4-00:00:00 [6400]=4-00:00:00)
+declare -A MEM=([25]=1G [50]=1G [100]=2G [200]=2G [400]=4G [800]=2G [1600]=6G [3200]=20G [6400]=48G)
+declare -A CPUS=([25]=4 [50]=4 [100]=8 [200]=16 [400]=16 [800]=16 [1600]=16 [3200]=16 [6400]=16)
+declare -A QOS=([25]=normal [50]=normal [100]=normal [200]=normal [400]=normal [800]=normal [1600]=long [3200]=normal [6400]=normal)
 sub() {  # sub <arm> <N> <cpus> [sbatch options...]
     local arm=$1 N=$2 c=$3; shift 3
     sbatch --parsable --job-name="X${MER}_${arm}_N${N}" --cpus-per-task="$c" --mem="${MEM[$N]}" \

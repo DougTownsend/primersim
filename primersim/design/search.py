@@ -116,8 +116,19 @@ class Tracker:
                  checkpoint_min_interval_s: float = 10.0,
                  plateau: Optional[Dict] = None,
                  checkpoint_max_interval_s: float = 300.0,
-                 resume: Optional[Dict] = None):
+                 resume: Optional[Dict] = None,
+                 thal_cache_path: Optional[str] = None,
+                 thal_cache_interval_s: float = 3600.0):
         self.problem, self.tau, self.budget = problem, tau, budget_s
+        # Thal-cache file (kept apart from the checkpoint: it is GBs and never
+        # leaves the cluster). The caller has made it match the starting
+        # state; it is rewritten with a checkpoint when the sequences have
+        # changed since the last write, at most every thal_cache_interval_s
+        # (and with the final checkpoint), so a resume recomputes few primers.
+        self.thal_cache_path = thal_cache_path
+        self.thal_cache_interval = thal_cache_interval_s
+        self.cache_seqs = problem.sequences() if thal_cache_path else None
+        self.cache_saved_t = 0.0
         self.label = label
         self.progress_every = progress_every_s
         self.checkpoint_path = checkpoint_path
@@ -271,6 +282,26 @@ class Tracker:
             json.dump(data, fh)
         os.replace(tmp, self.checkpoint_path)
         self.ckpt_dirty, self.last_ckpt_t = False, t
+        self.save_thal_cache(t, force=final)
+
+    def save_thal_cache(self, t: float, force: bool = False) -> None:
+        if self.thal_cache_path is None:
+            return
+        if not force and t - self.cache_saved_t < self.thal_cache_interval:
+            return
+        if self.problem.design.pending():   # mid-move: wait for a committed state
+            return
+        seqs = self.problem.sequences()
+        if seqs == self.cache_seqs:
+            return
+        t0 = time.time()
+        try:
+            self.problem.save_thal_cache(self.thal_cache_path)
+        except RuntimeError as e:   # e.g. uncommitted move: try at the next checkpoint
+            print(f"warning: thal cache not saved: {e}", flush=True)
+            return
+        self.cache_seqs, self.cache_saved_t = seqs, t
+        print(f"{self.label}: thal cache saved ({time.time() - t0:.0f}s)", flush=True)
 
     def log(self, F: float, q: np.ndarray, force: bool = False) -> None:
         t = self.elapsed()

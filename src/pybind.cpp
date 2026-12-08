@@ -53,18 +53,18 @@ std::vector<pairing> to_pairings(const std::vector<AddrTuple> &addrs) {
 class Engine {
 public:
     Engine(const std::string &primers_file, double mv, double dv,
-           double dntp, unsigned int num_cpu)
+           double dntp, unsigned int num_cpu, const std::string &thal_cache = "")
         : mv_(mv), dv_(dv), dntp_(dntp) {
         pa_.num_cpu = num_cpu > 0 ? num_cpu : 1;
         pa_.read_primer_pool(primers_file.c_str());
         if (pa_.primer_pool.empty())
             throw std::runtime_error("no primers read from '" + primers_file + "'");
-        rebuild_cache();
+        init_cache(thal_cache);
     }
 
     // Build from in-memory sequences instead of a primers file.
     Engine(const std::vector<std::string> &seqs, double mv, double dv,
-           double dntp, unsigned int num_cpu)
+           double dntp, unsigned int num_cpu, const std::string &thal_cache = "")
         : mv_(mv), dv_(dv), dntp_(dntp) {
         if (seqs.empty()) throw std::invalid_argument("no sequences given");
         for (const auto &sq : seqs)
@@ -73,8 +73,29 @@ public:
                     throw std::invalid_argument("sequences must be ACGT");
         pa_.num_cpu = num_cpu > 0 ? num_cpu : 1;
         pa_.set_primer_pool(seqs);
-        rebuild_cache();
+        init_cache(thal_cache);
     }
+
+    // Thal-cache file (see Primeanneal::save_thal_cache): load_thal_cache
+    // fills the caches from it, recomputing primers it lacks; a missing or
+    // unusable file falls back to the full sweep.
+    void init_cache(const std::string &thal_cache) {
+        long r = -1;
+        if (!thal_cache.empty())
+            r = pa_.load_thal_cache(thal_cache, mv_, dv_, dntp_, /*temp_c=*/55.0, pa_.num_cpu,
+                                    /*allow_p3_stale=*/false, nullptr);
+        if (r < 0) {
+            rebuild_cache();
+            cache_loaded_ = false;
+            cache_repaired_ = 0;
+        } else {
+            cache_loaded_ = true;
+            cache_repaired_ = r;
+        }
+    }
+    void save_thal_cache(const std::string &path) const { pa_.save_thal_cache(path, true); }
+    bool cache_loaded() const { return cache_loaded_; }
+    long cache_repaired() const { return cache_repaired_; }
 
     size_t num_primers() const { return pa_.primer_pool.size(); }
 
@@ -281,6 +302,8 @@ private:
 
     Primeanneal pa_;
     double mv_, dv_, dntp_;
+    bool cache_loaded_ = false;
+    long cache_repaired_ = 0;
 };
 
 }  // namespace
@@ -292,15 +315,21 @@ PYBIND11_MODULE(_core, m) {
         .def(py::init([](const std::vector<std::string> &seqs, double mv, double dv,
                          double dntp, const std::vector<double> &temp_profile,
                          double address_conc, double primer_f, double primer_r,
-                         unsigned int threads, int score_kind) {
+                         unsigned int threads, int score_kind, const std::string &thal_cache) {
                  py::gil_scoped_release nogil;
                  return new Design(seqs, mv, dv, dntp, temp_profile, address_conc,
-                                   primer_f, primer_r, threads, score_kind);
+                                   primer_f, primer_r, threads, score_kind, thal_cache);
              }),
              py::arg("seqs"), py::arg("mv"), py::arg("dv"), py::arg("dntp"),
              py::arg("temp_profile"), py::arg("address_conc"),
              py::arg("primer_f"), py::arg("primer_r"), py::arg("threads"),
-             py::arg("score_kind"))
+             py::arg("score_kind"), py::arg("thal_cache") = "")
+        .def("save_thal_cache", [](const Design &d, const std::string &path) {
+                 py::gil_scoped_release nogil;
+                 d.save_thal_cache(path);
+             }, py::arg("path"))
+        .def("cache_loaded", &Design::cache_loaded)
+        .def("cache_repaired", &Design::cache_repaired)
         .def("num_primers", &Design::num_primers)
         .def("sequence", &Design::sequence, py::arg("p"))
         .def("set_sequence", [](Design &d, size_t p, const std::string &seq) {
@@ -385,12 +414,20 @@ PYBIND11_MODULE(_core, m) {
         .def("pending", &Design::pending);
 
     py::class_<Engine>(m, "Engine")
-        .def(py::init<const std::string &, double, double, double, unsigned int>(),
+        .def(py::init<const std::string &, double, double, double, unsigned int,
+                      const std::string &>(),
              py::arg("primers_file"), py::arg("mv"), py::arg("dv"),
-             py::arg("dntp"), py::arg("num_cpu"))
-        .def(py::init<const std::vector<std::string> &, double, double, double, unsigned int>(),
+             py::arg("dntp"), py::arg("num_cpu"), py::arg("thal_cache") = "",
+             py::call_guard<py::gil_scoped_release>())
+        .def(py::init<const std::vector<std::string> &, double, double, double, unsigned int,
+                      const std::string &>(),
              py::arg("seqs"), py::arg("mv"), py::arg("dv"),
-             py::arg("dntp"), py::arg("num_cpu"))
+             py::arg("dntp"), py::arg("num_cpu"), py::arg("thal_cache") = "",
+             py::call_guard<py::gil_scoped_release>())
+        .def("save_thal_cache", &Engine::save_thal_cache, py::arg("path"),
+             py::call_guard<py::gil_scoped_release>())
+        .def("cache_loaded", &Engine::cache_loaded)
+        .def("cache_repaired", &Engine::cache_repaired)
         .def("num_primers", &Engine::num_primers)
         .def("primer_seq", &Engine::primer_seq, py::arg("i"))
         .def("num_cpu", &Engine::num_cpu)

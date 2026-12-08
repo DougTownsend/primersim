@@ -54,6 +54,7 @@ import time
 from dataclasses import asdict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 import phase3_pilot as p1  # noqa: E402  (calibrate_tau, SLS_CONFIGS)
 
 from primersim.design import Conditions, SeqRules  # noqa: E402
@@ -104,6 +105,15 @@ def main():
                     help="Aprime: re-pairing candidates sampled per SLS step (all of them if 8N is smaller)")
     ap.add_argument("--heartbeat-s", type=float, default=300.0,
                     help="rewrite the checkpoint at least this often (bounds time lost on a kill)")
+    ap.add_argument("--thal-cache-dir",
+                    help="where the thal-cache file (GBs at large N; restarts load it instead "
+                         "of redoing the thal sweep) goes; default <repo>/thal_cache/<basename of "
+                         "--out>, outside results/ so syncing results never copies it. It is "
+                         "deleted once the result is written. 'none' disables it")
+    ap.add_argument("--cache-only", action="store_true",
+                    help="build (or update) the thal-cache file for this job's starting state "
+                         "with --threads workers and exit: no search, no result, so a few-core "
+                         "search submitted after it skips the thal sweep")
     ap.add_argument("--fresh", action="store_true",
                     help="start over even if a checkpoint exists")
     ap.add_argument("--finalize", action="store_true",
@@ -172,6 +182,14 @@ def main():
                       "checkpoint_max_interval_s": args.heartbeat_s,
                       "plateau": {"frac": args.plateau_frac, "eps": args.eps,
                                   "min_s": args.min_hours * 3600.0}})
+    from primersim import _core
+    if args.thal_cache_dir != "none" and not hasattr(_core.Design, "save_thal_cache"):
+        print(f"{name}: this primersim build has no thal-cache files; running without one",
+              flush=True)
+    elif args.thal_cache_dir != "none":
+        cdir = args.thal_cache_dir or os.path.join(REPO, "thal_cache", os.path.basename(out))
+        os.makedirs(cdir, exist_ok=True)
+        job["thal_cache"] = os.path.join(cdir, f"thal_{name}.bin")
     if args.arm in SOURCE_OF:
         src = os.path.join(out, name_of(SOURCE_OF[args.arm], args.N, args.seed) + ".json")
         with open(src) as fh:
@@ -181,6 +199,12 @@ def main():
 
     if resume is not None:
         job["resume"] = resume
+    if args.cache_only:
+        if "thal_cache" not in job:
+            sys.exit(f"{name}: --cache-only needs a thal-cache file (and a build that has them)")
+        if resume is not None and resume.get("final"):
+            sys.exit(f"{name}: the search is finished; the evaluation needs no new cache")
+        job["cache_only"] = True
     t = time.time()
     try:
         res = run_job(job)
@@ -188,6 +212,10 @@ def main():
         print(f"{name}: interrupted by {e}; checkpoint saved; resubmit (or let Slurm "
               f"requeue) to resume", flush=True)
         sys.exit(EXIT_INTERRUPTED)
+    if res.get("cache_only"):
+        print(f"{name}: thal cache ready at {res['thal_cache']} ({time.time() - t:.0f}s); "
+              f"no search (--cache-only)", flush=True)
+        return
     res["wall_s"] = time.time() - t
     res["tau_calibration"] = tau
     res["job"]["arm_label"] = args.arm
@@ -198,6 +226,10 @@ def main():
     print(f"{name}: stop {res['stop_reason']} after {res['elapsed_s'] / 3600:.2f} h; "
           f"worst log10 ratio {ev['worst_log10_ratio']:.3f}, median {ev['median_log10_ratio']:.3f}, "
           f"distinct primers {ev['distinct_primers']}; wall {res['wall_s'] / 3600:.2f} h", flush=True)
+    if job.get("thal_cache"):   # the result is written; the cache is no longer needed
+        for g in (job["thal_cache"], job["thal_cache"] + ".tmp"):
+            if os.path.exists(g):
+                os.remove(g)
 
 
 if __name__ == "__main__":

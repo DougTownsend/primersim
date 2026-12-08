@@ -414,6 +414,28 @@ namespace primersim{
             // the cations of the last populate_dimer_cache. `threads` workers.
             void update_primer(size_t p, const std::string &seq, unsigned int threads, bool full = true);
 
+            // Thal-cache persistence (dimer_cache, dimer_3p_cache,
+            // hairpin_cache), so a restarted job need not redo the O(N^2)
+            // thal sweep. The file holds the pool's sequences and the
+            // cations/temperature the caches were built at; it is written
+            // to path.tmp and renamed over path. p3_valid = false marks a
+            // file whose 3' cache and hairpins are stale (arm A's
+            // score-only mode).
+            void save_thal_cache(const std::string &path, bool p3_valid) const;
+            // Fill the caches for the current primer_pool from a file
+            // written by save_thal_cache, matching primers by sequence (the
+            // pool may be reordered, a subset, or differ from the file's).
+            // Primers not in the file are recomputed with update_primer.
+            // Returns how many were recomputed, or -1 (caches untouched) if
+            // the file is missing or unreadable, was built at other
+            // conditions, has a stale 3' cache and !allow_p3_stale, or
+            // lacks half or more of the pool's primers (a full
+            // populate_dimer_cache costs no more then). *p3_valid gets the
+            // file's flag.
+            long load_thal_cache(const std::string &path, double mv_conc, double dv_conc,
+                                 double dntp_conc, double temp_c, unsigned int threads,
+                                 bool allow_p3_stale, bool *p3_valid);
+
             // ---- Candidate overlays (parallel candidate evaluation) ----
             // Every cache entry and sequence that update_primer(p, seq, full)
             // would write, held aside instead of written. While a thread has

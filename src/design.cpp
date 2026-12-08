@@ -89,7 +89,7 @@ namespace primersim {
     Design::Design(const std::vector<std::string> &seqs, double mv, double dv,
                    double dntp, const std::vector<double> &temp_profile,
                    double address_conc, double primer_f, double primer_r,
-                   unsigned int threads, int score_kind)
+                   unsigned int threads, int score_kind, const std::string &thal_cache)
         : mv_(mv), dv_(dv), dntp_(dntp), conc_(address_conc), pf_(primer_f),
           pr_(primer_r), temps_(temp_profile), threads_(threads > 0 ? threads : 1),
           score_kind_(score_kind) {
@@ -99,8 +99,25 @@ namespace primersim {
         score_temp_c_ = temps_[0];
         pa.num_cpu = threads_;
         pa.set_primer_pool(seqs);
-        pa.populate_dimer_cache(mv, dv, dntp, /*temp_c=*/55.0);
+        long repaired = -1;
+        bool p3_valid = true;
+        if (!thal_cache.empty())   // arm A (score_kind 0) never reads the 3' cache
+            repaired = pa.load_thal_cache(thal_cache, mv, dv, dntp, /*temp_c=*/55.0, threads_,
+                                          /*allow_p3_stale=*/score_kind_ == 0, &p3_valid);
+        if (repaired < 0) {
+            pa.populate_dimer_cache(mv, dv, dntp, /*temp_c=*/55.0);
+        } else {
+            cache_loaded_ = true;
+            cache_repaired_ = repaired;
+            if (!p3_valid) p3_stale_ = true;
+        }
         if (score_kind_ >= 0) build_score();
+    }
+
+    void Design::save_thal_cache(const std::string &path) const {
+        if (!undo_.empty())
+            throw std::runtime_error("uncommitted changes; commit() or rollback() first");
+        pa.save_thal_cache(path, !p3_stale_);
     }
 
     Design::~Design() = default;
